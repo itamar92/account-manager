@@ -1563,6 +1563,15 @@ correctSwappedLocalDocTypes();
 
 migratePayeeTables();
 
+// Whether a supplier charges מע"מ on top of their fee — the same fact `band_members.business_type`
+// records for a member, and what decides whether paying them 1,000 means a transfer of 1,000 or of
+// 1,000 + מע"מ. NULL is «not set yet», and is treated as no VAT until somebody says otherwise.
+// After the rebuild above, so a table it recreates cannot drop the column.
+addColumnIfMissing('band_suppliers', 'business_type', 'TEXT');
+// The מע"מ rate a payment was grossed up by: 0 for a payee who charges none. `amount` is the
+// transfer including it; the lines keep the pre-VAT cost-line figures they settle.
+addColumnIfMissing('supplier_payments', 'vat_percent', 'REAL NOT NULL DEFAULT 0');
+
 /**
  * The payment-line invariants: a show's cost line is settled by at most one payment, and so is
  * one member's share of one show.

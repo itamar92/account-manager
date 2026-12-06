@@ -41,7 +41,7 @@ export interface MorningDocument {
   type: number;
   documentDate: string; // YYYY-MM-DD
   dueDate?: string | null;
-  status: number; // 0 = open, 1 = closed/paid, anything else treated as cancelled
+  status: number; // see MORNING_STATUS in morningSync.ts: 0 open, 1/2 closed, 3 cancels another, 4 cancelled
   amount: number; // total, including VAT
   amountOpened?: number; // of that total, what is still owed
   vat?: number;

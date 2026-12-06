@@ -55,7 +55,7 @@ import {
 import {
   deletePayment, invoiceQueue, linkDocument, listPayments, openLines, recordPayment,
   pruneOrphanPayments, setResolution, runMatch, searchDocuments, supplierInvoiceGaps,
-  syncLinePayments, unlinkDocument,
+  syncLinePayments, unlinkDocument, repricePayeePayments, payeeVatPercent,
   PAYMENT_RESOLUTIONS, type PaymentResolution,
 } from './supplierPayments.js';
 import {
@@ -1855,12 +1855,18 @@ router.put('/band/members/:key', requireOwner, handle((req, res) => {
     String(b.morning_supplier_id ?? '').trim() || null,
     req.params.key
   );
+  // מורשה ↔ פטור changes what their open payments should come to, VAT included or not.
+  if (b.business_type !== existing.business_type) repricePayeePayments({ kind: 'member', id: req.params.key });
   res.json({ member: bandMemberByKey(req.params.key) });
 }));
 
 router.get('/band/suppliers', requireAuth, handle((_req, res) => {
   res.json({ suppliers: suppliersWithDebts() });
 }));
+
+/** A supplier's business type: one of the members' three, or null for «not set yet». */
+const supplierBusinessType = (value: unknown): string | null =>
+  BUSINESS_TYPES.some((t) => t.value === value) ? String(value) : null;
 
 /** A supplier's standing fee. Negative is meaningless, and 0 means "no standing rate". */
 const supplierAmount = (value: unknown): number => round2(Math.max(0, Number(value) || 0));
@@ -1888,8 +1894,8 @@ router.post('/band/suppliers', requireOwner, handle((req, res) => {
     db.prepare(
       `INSERT INTO band_suppliers
          (id, name, email, role, phone, notes, default_amount,
-          tax_id, morning_supplier_id, aliases, expects_invoice)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          tax_id, morning_supplier_id, aliases, expects_invoice, business_type)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id, name.trim(), email?.trim() || null, role, phone || null, notes || null,
       supplierAmount(default_amount),
@@ -1900,7 +1906,8 @@ router.post('/band/suppliers', requireOwner, handle((req, res) => {
       null,
       // Defaulting on: most suppliers do invoice, and a supplier wrongly expected to is one
       // visible row to dismiss, where one wrongly not expected to is money silently untracked.
-      b.expects_invoice === undefined || b.expects_invoice ? 1 : 0
+      b.expects_invoice === undefined || b.expects_invoice ? 1 : 0,
+      supplierBusinessType(b.business_type)
     );
   } catch {
     return res.status(409).json({ error: 'כבר קיים ספק עם האימייל הזה' });
@@ -1929,7 +1936,7 @@ router.put('/band/suppliers/:id', requireOwner, handle((req, res) => {
     db.prepare(
       `UPDATE band_suppliers
          SET name = ?, email = ?, role = ?, phone = ?, notes = ?, default_amount = ?,
-             tax_id = ?, morning_supplier_id = ?, aliases = ?, expects_invoice = ?
+             tax_id = ?, morning_supplier_id = ?, aliases = ?, expects_invoice = ?, business_type = ?
        WHERE id = ?`
     ).run(
       String(b.name).trim(), b.email?.trim() || null, b.role, b.phone || null, b.notes || null,
@@ -1938,6 +1945,7 @@ router.put('/band/suppliers/:id', requireOwner, handle((req, res) => {
       String(b.morning_supplier_id ?? '').trim() || null,
       existing.aliases ?? null,
       b.expects_invoice ? 1 : 0,
+      supplierBusinessType(b.business_type),
       req.params.id
     );
   } catch {
@@ -1957,6 +1965,10 @@ router.put('/band/suppliers/:id', requireOwner, handle((req, res) => {
   if (b.role !== existing.role) {
     db.prepare("DELETE FROM band_event_assignments WHERE supplier_id = ? AND source = 'calendar'")
       .run(req.params.id);
+  }
+  // Marked מורשה (or no longer): their open payments are re-priced with or without מע"מ.
+  if (supplierBusinessType(b.business_type) !== (existing.business_type ?? null)) {
+    repricePayeePayments({ kind: 'supplier', id: req.params.id });
   }
   autoAssignAll();
   res.json({ supplier: listSuppliers().find((s) => s.id === req.params.id) });
@@ -2044,7 +2056,13 @@ router.get('/band/payees/:kind/:id/open-lines', requireAuth, handle((req, res) =
     payee_kind: req.params.kind, payee_id: req.params.id,
   });
   if (!payee) return res.status(404).json({ error: 'payee not found' });
-  res.json({ lines: openLines(payee) });
+  // The pay dialog grosses the ticked lines up by this, exactly as recordPayment will.
+  const full = listPayees().find((p) => p.kind === payee.kind && p.id === payee.id);
+  res.json({
+    lines: openLines(payee),
+    vat_percent: payeeVatPercent(full),
+    business_type: full?.business_type ?? null,
+  });
 }));
 
 /** The address the pay dialog used before members could be paid; kept for old links. */
@@ -2312,6 +2330,7 @@ router.post('/invoices/issue-to-morning', requireOwner, handleAsync(async (req, 
     sendEmail: Boolean(b.send_email),
     paymentType: b.payment_type != null ? parseInt(b.payment_type, 10) : undefined,
     paymentDate: b.payment_date || undefined,
+    lines: Array.isArray(b.lines) ? b.lines : undefined,
   });
   res.json({ result, invoice });
 }));
@@ -2329,6 +2348,7 @@ router.post('/invoices/:id/push-to-morning', requireOwner, handleAsync(async (re
     sendEmail: Boolean(b.send_email),
     paymentType: b.payment_type != null ? parseInt(b.payment_type, 10) : undefined,
     paymentDate: b.payment_date || undefined,
+    lines: Array.isArray(b.lines) ? b.lines : undefined,
   });
   res.json({ result, invoice: getInvoice(req.params.id) });
 }));
