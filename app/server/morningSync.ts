@@ -195,8 +195,9 @@ function upsertDocument(doc: MorningDocument, today: string): 'created' | 'updat
   const status = mapStatus(doc);
   // Morning's own "still owed" figure, kept as it comes. A document it has closed against
   // a receipt reports 0 here whatever its status says, which is what the collection
-  // figures are counted from. A cancelled document owes nothing, whatever it reports.
-  const openAmount = status === 'cancelled' ? 0 : typeof doc.amountOpened === 'number' ? round2(doc.amountOpened) : null;
+  // figures are counted from. A cancelled or closed document owes nothing, whatever it
+  // reports — Morning leaves the full open figure on a חשבון עסקה it has closed.
+  const openAmount = status !== 'issued' ? 0 : typeof doc.amountOpened === 'number' ? round2(doc.amountOpened) : null;
   const date = (doc.documentDate || '').slice(0, 10) || today;
 
   if (existing) {

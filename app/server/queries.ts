@@ -41,9 +41,18 @@ export const chargeableWorkSql = (alias = '') => {
   return `(${col}status = 'unpaid' AND ${col}date <= ?)`;
 };
 
+/**
+ * What a document still has outstanding, as SQL.
+ *
+ * Cancelled or closed («שולם») owes nothing, whatever `open_amount` says: Morning keeps the
+ * full open figure on a חשבון עסקה it closes — paid, or replaced by the tax invoice — so taking
+ * that figure over the status kept closed proformas in «באיחור תשלום» for good. An open document
+ * owes Morning's own figure when there is one (a part-paid invoice owes only the rest), else
+ * its total.
+ */
 export const outstandingSql = (alias = '') => {
   const col = alias ? `${alias}.` : '';
-  return `(CASE WHEN ${col}status = 'cancelled' THEN 0
+  return `(CASE WHEN ${col}status IN ('cancelled', 'paid') THEN 0
                 WHEN ${col}open_amount IS NOT NULL THEN ${col}open_amount
                 WHEN ${col}status = 'issued' THEN ${col}total
                 ELSE 0 END)`;
