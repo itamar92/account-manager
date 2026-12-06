@@ -18,6 +18,14 @@ import { ExpenseCategoriesPanel } from './ExpenseCategoriesPanel';
  * open debt across every show they have already played.
  */
 /** A role's name out of a list that may still be loading — for a note about the one just picked. */
+/** What a supplier is registered as — decides whether paying them adds מע"מ. */
+const SUPPLIER_BUSINESS_TYPES = [
+  { value: 'morshe', label: 'עוסק מורשה / חברה (מוסיפים מע״מ)' },
+  { value: 'patur', label: 'עוסק פטור (ללא מע״מ)' },
+  { value: 'none', label: 'לא רשום (ללא חשבונית)' },
+];
+const SHORT_BUSINESS_TYPE: Record<string, string> = { morshe: 'מורשה', patur: 'פטור', none: 'לא רשום' };
+
 const roleNameOf = (roles: SupplierRole[], key: string): string =>
   roles.find((r) => r.key === key)?.name || key;
 
@@ -136,6 +144,12 @@ export function SuppliersTab({ isOwner, onError }: TabProps) {
           { key: 'name', header: 'שם', mobile: 'title', sortValue: (s) => s.name, className: 'font-medium', render: (s) => s.name },
           { key: 'role', header: 'תפקיד', sortValue: (s) => roleName(s.role), render: (s) => roleName(s.role) },
           {
+            key: 'business', header: 'סוג עסק', sortValue: (s: any) => s.business_type || '',
+            render: (s: any) => s.business_type
+              ? <span className="text-ink-2">{SHORT_BUSINESS_TYPE[s.business_type] || s.business_type}</span>
+              : <span className="text-warn" title="בלי זה התשלום נרשם ללא מע״מ">לא הוגדר</span>,
+          },
+          {
             key: 'email', header: 'אימייל', sortValue: (s) => s.email,
             render: (s) => <span dir="ltr">{s.email || '—'}</span>,
           },
@@ -240,6 +254,21 @@ export function SuppliersTab({ isOwner, onError }: TabProps) {
             <p className="text-[12px] text-faint -mt-1">
               0 = אין תעריף קבוע. סכום שהוקלד ידנית בהופעה לא יידרס.
             </p>
+            <label className="block">
+              <span className="block text-[13px] text-muted mb-1.5">סוג עסק</span>
+              <select
+                value={supplierModal.business_type || ''}
+                onChange={(e) => setSupplierModal({ ...supplierModal, business_type: e.target.value || null })}
+                className={fieldClass}
+              >
+                <option value="">לא הוגדר</option>
+                {SUPPLIER_BUSINESS_TYPES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
+              </select>
+              <span className="block text-[12px] text-faint mt-1.5">
+                התעריף ושורות העלות הם לפני מע״מ. לעוסק מורשה התשלום נרשם בתוספת מע״מ — וזה הסכום
+                שמחפשים בחשבונית שלו. שינוי כאן מעדכן גם תשלומים שעדיין ממתינים לחשבונית.
+              </span>
+            </label>
             <div className="border-t border-line pt-3 space-y-3">
               <p className="text-[12px] text-faint">
                 שיוך חשבוניות מ־Morning: ח.פ/ת.ז הוא זיהוי ודאי ומאפשר שיוך אוטומטי; שם חלופי הוא

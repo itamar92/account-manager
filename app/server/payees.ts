@@ -27,8 +27,13 @@ export interface Payee {
   /** Suppliers: the cost line they are hired for, and what the band calls it. */
   role?: string;
   role_name?: string;
-  /** Members: what kind of business they run, which is what decides the line above. */
-  business_type?: string;
+  /**
+   * What kind of business they run — 'morshe', 'patur' or 'none'; for a supplier also null
+   * while nobody has said. For a member it also decides the line above.
+   */
+  business_type?: string | null;
+  /** Whether paying them adds מע"מ on top of the fee: an עוסק מורשה (or a company) does. */
+  charges_vat: boolean;
   /** Whether they are still someone the band would pay today. */
   active: boolean;
 }
@@ -69,6 +74,8 @@ const supplierPayee = (row: any, roles?: Map<string, string>): Payee => ({
   // Carried with the payee rather than looked up on the screen: a dropdown that labels a
   // supplier by their role should say what the band calls that role, not its column name.
   role_name: (roles || roleNameMap()).get(row.role) || row.role,
+  business_type: row.business_type ?? null,
+  charges_vat: row.business_type === 'morshe',
   active: true,
 });
 
@@ -90,6 +97,7 @@ const memberPayee = (row: any): Payee => ({
   tax_id: row.tax_id ?? null,
   morning_supplier_id: row.morning_supplier_id ?? null,
   business_type: row.business_type,
+  charges_vat: row.business_type === 'morshe',
   active: !!row.active,
 });
 

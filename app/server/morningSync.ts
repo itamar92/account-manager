@@ -7,17 +7,46 @@ import {
 import { computeDueDate, createInvoice } from './invoiceService.js';
 import { getBusinessDetails, type BusinessDetails } from './business.js';
 import {
-  createDocument, documentUrl, isMorningConfigured, MorningError, searchAllDocuments, type MorningDocument,
+  createDocument, documentUrl, getDocument, isMorningConfigured, MorningError, searchAllDocuments, type MorningDocument,
 } from './morningClient.js';
 import { expensesStatus } from './morningExpenses.js';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
-/** Green Invoice status codes → our invoice lifecycle. */
-function mapStatus(doc: MorningDocument): 'issued' | 'paid' | 'cancelled' {
-  if (doc.status === 1) return 'paid';
-  if (doc.status === 3 || doc.status === -1) return 'cancelled';
-  return 'issued';
+/**
+ * Morning's document status codes, as its API documents them. The original mapping here had
+ * them wrong — it took 3 for "cancelled" and everything else for open — so an invoice Morning
+ * had cancelled with a חשבונית זיכוי (status 4) stayed open here for good.
+ */
+export const MORNING_STATUS = {
+  OPEN: 0, // פתוח
+  CLOSED: 1, // סגור
+  CLOSED_MANUALLY: 2, // סגור ידנית
+  CANCELS_OTHER: 3, // מבטל מסמך אחר — the credit invoice that cancelled a document
+  CANCELLED: 4, // מבוטל — the document a credit invoice cancelled
+} as const;
+
+/**
+ * Green Invoice status codes → our invoice lifecycle.
+ *
+ * A document cancelled in full by a credit invoice and the credit invoice that cancelled it
+ * both become «cancelled»: the pair nets to nothing, and leaving both out of the income sums
+ * says that as well as counting both would, without a −X sitting in the month of the credit
+ * against an invoice that is no longer shown. A partial credit keeps its own open/closed status
+ * and is counted, per ACCOUNTING_DOC_TYPES.
+ */
+export function mapStatus(doc: Pick<MorningDocument, 'status'>): 'issued' | 'paid' | 'cancelled' {
+  switch (Number(doc.status)) {
+    case MORNING_STATUS.CLOSED:
+    case MORNING_STATUS.CLOSED_MANUALLY:
+      return 'paid';
+    case MORNING_STATUS.CANCELS_OTHER:
+    case MORNING_STATUS.CANCELLED:
+    case -1:
+      return 'cancelled';
+    default:
+      return 'issued';
+  }
 }
 
 /** Fills a client's missing email from a Morning document — never overwrites one already set. */
@@ -62,87 +91,129 @@ export interface PullResult {
 }
 
 /**
- * Pulls documents from Morning into the local database, upserting on the Morning
- * document id (`invoices.external_id`).
- *
- * Locally-edited financial data is never clobbered: an existing invoice only has its
- * status, dates and totals refreshed. Works are created for revenue documents that
- * don't have any yet, so every invoice line traces back to a work row.
+ * Pulls documents from Morning into the local database (see `upsertDocument`): every document
+ * dated inside the sync window, plus every document still open here that is older than it.
  */
-export function pullFromMorning(options: { days?: number } = {}): Promise<PullResult> {
+export async function pullFromMorning(options: { days?: number } = {}): Promise<PullResult> {
   const days = options.days ?? getMorningSyncDays();
   const to = new Date().toISOString().slice(0, 10);
   const from = new Date(Date.now() - days * 86400_000).toISOString().slice(0, 10);
 
-  return searchAllDocuments({
+  const docs = await searchAllDocuments({
     fromDate: from,
     toDate: to,
     types: [...REVENUE_DOC_TYPES, ...CREDIT_DOC_TYPES, DOC_TYPE.PROFORMA],
-  }).then((docs) => {
-    let created = 0;
-    let updated = 0;
-    let skipped = 0;
-
-    const tx = db.transaction(() => {
-      for (const doc of docs) {
-        if (!doc.id) {
-          skipped++;
-          continue;
-        }
-        const existing = db.prepare('SELECT id, client_id FROM invoices WHERE external_id = ?').get(doc.id) as
-          | { id: string; client_id: string }
-          | undefined;
-
-        const { subtotal, vat, total } = splitVat(doc);
-        const status = mapStatus(doc);
-        // Morning's own "still owed" figure, kept as it comes. A document it has closed against
-        // a receipt reports 0 here whatever its status says, which is what the collection
-        // figures are counted from.
-        const openAmount = typeof doc.amountOpened === 'number' ? round2(doc.amountOpened) : null;
-        const date = (doc.documentDate || '').slice(0, 10) || to;
-
-        if (existing) {
-          db.prepare(
-            `UPDATE invoices SET number = ?, doc_type = ?, date = ?, due_date = ?,
-               subtotal = ?, vat_amount = ?, total = ?, status = ?, open_amount = ?,
-               paid_date = CASE WHEN ? = 'paid' THEN COALESCE(paid_date, ?) ELSE NULL END
-             WHERE id = ?`
-          ).run(
-            String(doc.number ?? ''), doc.type, date, doc.dueDate ?? null,
-            subtotal, vat, total, status, openAmount, status, date, existing.id
-          );
-          updated++;
-          syncWorkStatuses(existing.id, status);
-          // The client may have been renamed locally, so it is found by the invoice rather
-          // than by name — a rename must not spawn a duplicate client here.
-          fillClientEmail(existing.client_id, doc.client);
-          continue;
-        }
-
-        const invoiceId = uuid();
-        const clientId = resolveClient(doc.client);
-        db.prepare(
-          `INSERT INTO invoices (id, number, doc_type, client_id, date, due_date, subtotal, vat_amount, total,
-             status, open_amount, paid_date, external_id, source, notes)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'morning', ?)`
-        ).run(
-          invoiceId, String(doc.number ?? ''), doc.type, clientId, date, doc.dueDate ?? null,
-          subtotal, vat, total, status, openAmount, status === 'paid' ? date : null,
-          doc.id, doc.remarks ?? null
-        );
-
-        // Proformas mirror a sale a tax document already records, and a cancelled document
-        // never earned anything — neither should produce work rows.
-        if (isRevenueDoc(doc.type) && status !== 'cancelled')
-          createWorksForDocument(invoiceId, clientId, doc, date, status);
-        created++;
-      }
-      setSetting('morning_last_sync', new Date().toISOString());
-    });
-
-    tx();
-    return { fetched: docs.length, created, updated, skipped, from, to };
   });
+  // The search is by document date, so an invoice older than the window is never seen again —
+  // and that is exactly the one a client pays, or a credit invoice cancels, months later.
+  const stale = await fetchStaleOpenDocuments(new Set(docs.map((d) => d.id).filter(Boolean)));
+
+  let created = 0;
+  let updated = 0;
+  let skipped = 0;
+
+  const tx = db.transaction(() => {
+    for (const doc of docs) {
+      const outcome = upsertDocument(doc, to);
+      if (outcome === 'created') created++;
+      else if (outcome === 'updated') updated++;
+      else skipped++;
+    }
+    // Only ever refreshed — a stale document is one this app already holds.
+    for (const doc of stale) if (upsertDocument(doc, to) === 'updated') updated++;
+    setSetting('morning_last_sync', new Date().toISOString());
+  });
+
+  tx();
+  return { fetched: docs.length + stale.length, created, updated, skipped, from, to };
+}
+
+/** How many out-of-window open documents one sync re-reads, one request each. */
+const STALE_REFRESH_LIMIT = 100;
+
+/**
+ * The documents this app still shows as open that the date-window search did not return,
+ * read one by one from Morning so a payment or a cancellation made since reaches them.
+ * A document Morning no longer answers for is skipped, not treated as an error.
+ */
+async function fetchStaleOpenDocuments(seen: Set<string>): Promise<MorningDocument[]> {
+  const rows = db
+    .prepare(
+      `SELECT external_id FROM invoices
+       WHERE external_id IS NOT NULL AND external_id != '' AND status = 'issued'
+       ORDER BY date DESC LIMIT ?`
+    )
+    .all(STALE_REFRESH_LIMIT + seen.size) as Array<{ external_id: string }>;
+  const ids = rows.map((r) => r.external_id).filter((id) => !seen.has(id)).slice(0, STALE_REFRESH_LIMIT);
+
+  const out: MorningDocument[] = [];
+  for (const id of ids) {
+    try {
+      const doc = await getDocument(id);
+      if (doc?.id) out.push(doc);
+    } catch (err) {
+      if (!(err instanceof MorningError)) throw err;
+    }
+  }
+  return out;
+}
+
+/**
+ * Writes one Morning document into the local database, upserting on the Morning document id
+ * (`invoices.external_id`).
+ *
+ * Locally-edited financial data is never clobbered: an existing invoice only has its status,
+ * dates and totals refreshed. Works are created for revenue documents that don't have any yet,
+ * so every invoice line traces back to a work row.
+ */
+function upsertDocument(doc: MorningDocument, today: string): 'created' | 'updated' | 'skipped' {
+  if (!doc.id) return 'skipped';
+  const existing = db.prepare('SELECT id, client_id FROM invoices WHERE external_id = ?').get(doc.id) as
+    | { id: string; client_id: string }
+    | undefined;
+
+  const { subtotal, vat, total } = splitVat(doc);
+  const status = mapStatus(doc);
+  // Morning's own "still owed" figure, kept as it comes. A document it has closed against
+  // a receipt reports 0 here whatever its status says, which is what the collection
+  // figures are counted from. A cancelled document owes nothing, whatever it reports.
+  const openAmount = status === 'cancelled' ? 0 : typeof doc.amountOpened === 'number' ? round2(doc.amountOpened) : null;
+  const date = (doc.documentDate || '').slice(0, 10) || today;
+
+  if (existing) {
+    db.prepare(
+      `UPDATE invoices SET number = ?, doc_type = ?, date = ?, due_date = ?,
+         subtotal = ?, vat_amount = ?, total = ?, status = ?, open_amount = ?,
+         paid_date = CASE WHEN ? = 'paid' THEN COALESCE(paid_date, ?) ELSE NULL END
+       WHERE id = ?`
+    ).run(
+      String(doc.number ?? ''), doc.type, date, doc.dueDate ?? null,
+      subtotal, vat, total, status, openAmount, status, date, existing.id
+    );
+    syncWorkStatuses(existing.id, status);
+    // The client may have been renamed locally, so it is found by the invoice rather
+    // than by name — a rename must not spawn a duplicate client here.
+    fillClientEmail(existing.client_id, doc.client);
+    return 'updated';
+  }
+
+  const invoiceId = uuid();
+  const clientId = resolveClient(doc.client);
+  db.prepare(
+    `INSERT INTO invoices (id, number, doc_type, client_id, date, due_date, subtotal, vat_amount, total,
+       status, open_amount, paid_date, external_id, source, notes)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'morning', ?)`
+  ).run(
+    invoiceId, String(doc.number ?? ''), doc.type, clientId, date, doc.dueDate ?? null,
+    subtotal, vat, total, status, openAmount, status === 'paid' ? date : null,
+    doc.id, doc.remarks ?? null
+  );
+
+  // Proformas mirror a sale a tax document already records, and a cancelled document
+  // never earned anything — neither should produce work rows.
+  if (isRevenueDoc(doc.type) && status !== 'cancelled')
+    createWorksForDocument(invoiceId, clientId, doc, date, status);
+  return 'created';
 }
 
 /** Keeps an invoice's works in step with a status change that came from Morning. */
@@ -214,6 +285,18 @@ export interface PushInvoiceOptions {
    */
   paymentType?: number;
   paymentDate?: string;
+  /**
+   * The document's lines as edited in the dialog: per work, the text and the pre-VAT price to
+   * bill. A work left out keeps its own values. What is issued is written back to the works,
+   * so the app and the document never disagree about what was billed.
+   */
+  lines?: LineEdit[];
+}
+
+export interface LineEdit {
+  id: string;
+  description?: string;
+  amount?: number | string;
 }
 
 type InvoiceRow = {
@@ -237,6 +320,50 @@ type InvoiceRow = {
 };
 
 type WorkRow = { id: string; date: string; description: string; amount: number; vat_amount: number; total: number };
+
+/**
+ * The works with the dialog's edits applied, VAT recomputed the way a work's own VAT is.
+ * Checked before Morning is called — an issued document cannot be taken back.
+ */
+export function applyLineEdits(works: WorkRow[], edits: LineEdit[] | undefined, vatPercent = getVatPercent()): WorkRow[] {
+  if (!edits?.length) return works;
+  const byId = new Map(edits.map((e) => [e.id, e]));
+  for (const edit of edits)
+    if (!works.some((w) => w.id === edit.id)) throw new MorningError('שורה ששונתה לא שייכת למסמך הזה', 400);
+
+  const out = works.map((work) => {
+    const edit = byId.get(work.id);
+    if (!edit) return work;
+    const description = edit.description !== undefined ? String(edit.description).trim() : work.description;
+    if (!description) throw new MorningError('לכל שורה במסמך צריך תיאור', 400);
+    const amount = edit.amount !== undefined && edit.amount !== '' ? round2(Number(edit.amount)) : work.amount;
+    if (!Number.isFinite(amount) || amount < 0)
+      throw new MorningError(`הסכום בשורה «${description}» לא תקין`, 400);
+    if (description === work.description && amount === round2(work.amount)) return work;
+    const vat = round2((amount * vatPercent) / 100);
+    return { ...work, description, amount, vat_amount: vat, total: round2(amount + vat) };
+  });
+  if (!(out.reduce((sum, w) => sum + w.amount, 0) > 0)) throw new MorningError('סכום המסמך חייב להיות גדול מאפס', 400);
+  return out;
+}
+
+/**
+ * Writes issued lines back to their works. A changed description is locked, as a hand edit is,
+ * so the calendar sync never renames a line that is already on a document.
+ */
+function saveLineEdits(original: WorkRow[], issued: WorkRow[]) {
+  const update = db.prepare(
+    `UPDATE works SET description = ?, amount = ?, vat_amount = ?, total = ?,
+       description_locked = CASE WHEN ? THEN 1 ELSE description_locked END
+     WHERE id = ?`
+  );
+  issued.forEach((work, i) => {
+    const before = original[i];
+    if (work === before) return;
+    update.run(work.description, work.amount, work.vat_amount, work.total,
+      work.description !== before.description ? 1 : 0, work.id);
+  });
+}
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -488,15 +615,16 @@ export function buildPendingMorningDraft(input: { clientId: string; workIds: str
  * Issues a local invoice as a real document in Morning and adopts the number Morning
  * assigns, replacing the provisional `AM-*` number.
  *
- * Whatever the dialog changed — document type, dates, subject, remarks — is written back
- * to the local invoice as well, so the two copies of the document agree.
+ * Whatever the dialog changed — document type, dates, subject, remarks, line text and prices — is written back
+ * to the local invoice and its works as well, so the two copies of the document agree.
  */
 export async function pushInvoiceToMorning(
   invoiceId: string,
   options: PushInvoiceOptions = {}
 ): Promise<PushResult> {
   const invoice = loadInvoiceForPush(invoiceId);
-  const works = loadWorksForPush(invoiceId);
+  const original = loadWorksForPush(invoiceId);
+  const works = applyLineEdits(original, options.lines);
   const fields = resolveDocumentFields(
     {
       docType: invoice.doc_type,
@@ -514,13 +642,18 @@ export async function pushInvoiceToMorning(
     fields,
   });
 
-  db.prepare(
-    `UPDATE invoices SET external_id = ?, number = ?, doc_type = ?, date = ?, due_date = ?,
-       notes = ?, source = ? WHERE id = ?`
-  ).run(
-    doc.id, String(doc.number ?? invoice.number), doc.type ?? fields.docType, fields.date, fields.dueDate,
-    fields.remarks || invoice.notes, 'morning', invoiceId
-  );
+  const sum = (pick: (w: WorkRow) => number) => round2(works.reduce((total, w) => total + (Number(pick(w)) || 0), 0));
+  db.transaction(() => {
+    saveLineEdits(original, works);
+    db.prepare(
+      `UPDATE invoices SET external_id = ?, number = ?, doc_type = ?, date = ?, due_date = ?,
+         notes = ?, source = ?, subtotal = ?, vat_amount = ?, total = ? WHERE id = ?`
+    ).run(
+      doc.id, String(doc.number ?? invoice.number), doc.type ?? fields.docType, fields.date, fields.dueDate,
+      fields.remarks || invoice.notes, 'morning',
+      sum((w) => w.amount), sum((w) => w.vat_amount), sum((w) => w.total), invoiceId
+    );
+  })();
 
   rememberClientEmail(invoice.client_id, invoice.client_email, fields.email);
 
@@ -546,7 +679,8 @@ export async function issueWorksToMorning(
   input: { clientId: string; workIds: string[] } & PushInvoiceOptions
 ): Promise<{ result: PushResult; invoice: any }> {
   const client = loadClientForIssue(input.clientId);
-  const works = loadWorksForIssue(input.clientId, input.workIds);
+  const original = loadWorksForIssue(input.clientId, input.workIds);
+  const works = applyLineEdits(original, input.lines);
   const today = new Date().toISOString().slice(0, 10);
   const fields = resolveDocumentFields(
     {
@@ -570,7 +704,9 @@ export async function issueWorksToMorning(
   // than as a failure to issue, which would invite issuing it a second time.
   let invoice: any;
   try {
-    invoice = createInvoice({
+    invoice = db.transaction(() => {
+      saveLineEdits(original, works);
+      return createInvoice({
       clientId: client.id,
       workIds: works.map((w) => w.id),
       date: fields.date,
@@ -580,7 +716,8 @@ export async function issueWorksToMorning(
       number: doc.number != null ? String(doc.number) : undefined,
       notes: fields.remarks || undefined,
       source: 'morning',
-    });
+      });
+    })();
   } catch (err: any) {
     throw new MorningError(
       `המסמך הונפק ב-Morning (מספר ${doc.number ?? doc.id}) אבל לא נשמר כאן: ${err.message}. ` +

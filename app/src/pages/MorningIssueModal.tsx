@@ -60,6 +60,34 @@ interface Form {
   /** Only read for the document types that also receipt the money — see `needsPayment`. */
   payment_type: number;
   payment_date: string;
+  /** The document's lines as they will be issued — text and pre-VAT price, editable per line. */
+  lines: Array<{ id: string; date: string; description: string; amount: string }>;
+}
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/**
+ * The lines and totals as edited, VAT worked out the way the server works it out for a work —
+ * per line, rounded — so the preview's total is the one Morning will issue.
+ */
+function editedLines(draft: Draft, form: Form) {
+  const lines = form.lines.map((l) => {
+    const amount = round2(Number(l.amount) || 0);
+    const vatAmount = round2((amount * draft.vatPercent) / 100);
+    return { id: l.id, date: l.date, description: l.description, amount, vatAmount, total: round2(amount + vatAmount) };
+  });
+  const sum = (pick: (l: (typeof lines)[number]) => number) => round2(lines.reduce((t, l) => t + pick(l), 0));
+  return { lines, subtotal: sum((l) => l.amount), vatAmount: sum((l) => l.vatAmount), total: sum((l) => l.total) };
+}
+
+/** Only the lines that differ from their works go to the server. */
+function lineEdits(draft: Draft, form: Form) {
+  return form.lines
+    .filter((l) => {
+      const orig = draft.lines.find((o) => o.id === l.id);
+      return !orig || orig.description !== l.description.trim() || round2(orig.amount) !== round2(Number(l.amount) || 0);
+    })
+    .map((l) => ({ id: l.id, description: l.description.trim(), amount: round2(Number(l.amount) || 0) }));
 }
 
 /**
@@ -164,6 +192,7 @@ export function MorningIssueModal({ invoiceId, pending, open, onClose, onIssued 
           send_email: false,
           payment_type: dr.paymentType,
           payment_date: dr.paymentDate,
+          lines: dr.lines.map((l) => ({ id: l.id, date: l.date, description: l.description, amount: String(l.amount) })),
         });
       })
       .catch((e) => setError(e.message));
@@ -194,14 +223,16 @@ export function MorningIssueModal({ invoiceId, pending, open, onClose, onIssued 
     if (!form || (!invoiceId && !pending)) return;
     setSending(true);
     setError('');
+    const { lines: _lines, ...fields } = form;
+    const body = { ...fields, lines: lineEdits(draft!, form) };
     try {
       const d = pending
         ? await post('/invoices/issue-to-morning', {
-            ...form,
+            ...body,
             client_id: pending.clientId,
             work_ids: pending.workIds,
           })
-        : await post(`/invoices/${invoiceId}/push-to-morning`, form);
+        : await post(`/invoices/${invoiceId}/push-to-morning`, body);
       onIssued(d.invoice, d.result);
     } catch (err: any) {
       setError(err.message);
@@ -257,7 +288,16 @@ export function MorningIssueModal({ invoiceId, pending, open, onClose, onIssued 
           onDueChange={(v) => { setDueTouched(true); setField('due_date', v); }}
           onPaymentDateChange={(v) => { setPaymentTouched(true); setField('payment_date', v); }}
           onResetDue={() => { setDueTouched(false); setField('due_date', computeDueDate(form.date, draft.paymentTermsDays)); }}
-          onContinue={() => { setError(''); setStep('preview'); }}
+          setLine={(id, key, value) =>
+            setForm((f) => (f ? { ...f, lines: f.lines.map((l) => (l.id === id ? { ...l, [key]: value } : l)) } : f))}
+          onResetLines={() => setField('lines', draft.lines.map((l) => ({ id: l.id, date: l.date, description: l.description, amount: String(l.amount) })))}
+          onContinue={() => {
+            const bad = form.lines.find((l) => !l.description.trim() || !(Number(l.amount) >= 0) || l.amount.trim() === '');
+            if (bad) return setError('לכל שורה צריך תיאור וסכום תקין');
+            if (!(editedLines(draft, form).subtotal > 0)) return setError('סכום המסמך חייב להיות גדול מאפס');
+            setError('');
+            setStep('preview');
+          }}
         />
       ) : (
         <div className="space-y-4">
@@ -293,7 +333,7 @@ export function MorningIssueModal({ invoiceId, pending, open, onClose, onIssued 
 }
 
 /** The document's fields, in the order they sit on the document itself. */
-function IssueForm({ draft, form, setField, setDate, onDueChange, onPaymentDateChange, onResetDue, onContinue }: {
+function IssueForm({ draft, form, setField, setDate, onDueChange, onPaymentDateChange, onResetDue, setLine, onResetLines, onContinue }: {
   draft: Draft;
   form: Form;
   setField: <K extends keyof Form>(key: K, value: Form[K]) => void;
@@ -301,8 +341,12 @@ function IssueForm({ draft, form, setField, setDate, onDueChange, onPaymentDateC
   onDueChange: (value: string) => void;
   onPaymentDateChange: (value: string) => void;
   onResetDue: () => void;
+  setLine: (id: string, key: 'description' | 'amount', value: string) => void;
+  onResetLines: () => void;
   onContinue: () => void;
 }) {
+  const edited = editedLines(draft, form);
+  const changed = lineEdits(draft, form).length > 0;
   return (
     <form
       className="space-y-4"
@@ -385,21 +429,50 @@ function IssueForm({ draft, form, setField, setDate, onDueChange, onPaymentDateC
       />
 
       <div>
-        <div className="text-[13px] text-muted mb-1.5">שורות המסמך ({draft.lines.length})</div>
-        <div className="border border-line rounded-xl divide-y divide-line max-h-48 overflow-y-auto">
-          {draft.lines.map((l) => (
-            <div key={l.id} className="flex items-center justify-between gap-3 px-3 py-2 text-sm">
-              <span className="min-w-0 truncate">{morningLine(l)}</span>
-              <span className="whitespace-nowrap" dir="ltr">{nisExact(l.amount)}</span>
+        <div className="flex items-center justify-between mb-1.5">
+          <span className="text-[13px] text-muted">שורות המסמך ({form.lines.length}) — אפשר לערוך תיאור וסכום</span>
+          {changed && (
+            <button type="button" onClick={onResetLines} className="text-xs text-accent hover:underline">
+              איפוס לשורות המקוריות
+            </button>
+          )}
+        </div>
+        <div className="border border-line rounded-xl divide-y divide-line max-h-72 overflow-y-auto">
+          {form.lines.map((l) => (
+            <div key={l.id} className="flex items-center gap-2 px-3 py-2 text-sm">
+              <div className="flex-1 min-w-0">
+                <input
+                  aria-label="תיאור השורה"
+                  value={l.description}
+                  onChange={(e) => setLine(l.id, 'description', e.target.value)}
+                  className={fieldClass}
+                  required
+                />
+                {docDate(l.date) && <div className="text-[11px] text-faint mt-0.5">יופיע כ: {morningLine(l)}</div>}
+              </div>
+              <div className="w-32 shrink-0">
+                <input
+                  aria-label="סכום לפני מע״מ"
+                  type="number" step="0.01" min="0" inputMode="decimal" dir="ltr"
+                  value={l.amount}
+                  onChange={(e) => setLine(l.id, 'amount', e.target.value)}
+                  className={fieldClass}
+                  required
+                />
+              </div>
             </div>
           ))}
+        </div>
+        <div className="flex justify-between text-xs text-muted mt-1.5">
+          <span>הסכומים לפני מע"מ. השינויים יישמרו גם בעבודות שבאפליקציה.</span>
+          <span dir="ltr">סה"כ כולל מע"מ: {nisExact(edited.total)}</span>
         </div>
         <p className="text-xs text-faint mt-1">
           שורה ב-Morning היא תיאור ומחיר בלבד, ולכן התאריך נכתב בתוך התיאור.
           {' '}
           {draft.invoiceId
-            ? 'לשינוי השורות יש לבטל את החשבונית ולבחור את העבודות מחדש.'
-            : 'לשינוי השורות אפשר לסגור ולבחור את העבודות מחדש.'}
+            ? 'להוספה או הסרה של שורות יש לבטל את החשבונית ולבחור את העבודות מחדש.'
+            : 'להוספה או הסרה של שורות אפשר לסגור ולבחור את העבודות מחדש.'}
         </p>
       </div>
 
@@ -465,6 +538,7 @@ function Letterhead({ business }: { business: Business }) {
 
 /** What the issued document will look like. Rendered light, like the document itself. */
 function DocumentPreview({ draft, form, docTypeLabel }: { draft: Draft; form: Form; docTypeLabel: string }) {
+  const { lines, subtotal, vatAmount, total } = editedLines(draft, form);
   return (
     <div className="bg-white text-slate-900 rounded-xl p-5 md:p-7 shadow-lg" dir="rtl">
       <Letterhead business={draft.business} />
@@ -506,7 +580,7 @@ function DocumentPreview({ draft, form, docTypeLabel }: { draft: Draft; form: Fo
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200">
-            {draft.lines.map((l) => (
+            {lines.map((l) => (
               <tr key={l.id}>
                 <td className="px-3 py-2">{morningLine(l)}</td>
                 <td className="px-3 py-2">1</td>
@@ -522,15 +596,15 @@ function DocumentPreview({ draft, form, docTypeLabel }: { draft: Draft; form: Fo
         <div className="w-full md:w-64 text-sm space-y-1">
           <div className="flex justify-between">
             <span className="text-slate-500">סה"כ לפני מע"מ</span>
-            <span dir="ltr">{nisExact(draft.subtotal)}</span>
+            <span dir="ltr">{nisExact(subtotal)}</span>
           </div>
           <div className="flex justify-between">
             <span className="text-slate-500">מע"מ {draft.vatPercent}%</span>
-            <span dir="ltr">{nisExact(draft.vatAmount)}</span>
+            <span dir="ltr">{nisExact(vatAmount)}</span>
           </div>
           <div className="flex justify-between font-bold text-base border-t border-slate-300 pt-1">
             <span>סה"כ לתשלום</span>
-            <span dir="ltr">{nisExact(draft.total)}</span>
+            <span dir="ltr">{nisExact(total)}</span>
           </div>
         </div>
       </div>
@@ -544,7 +618,7 @@ function DocumentPreview({ draft, form, docTypeLabel }: { draft: Draft; form: Fo
               {' · '}
               {he(form.payment_date)}
             </span>
-            <span dir="ltr">{nisExact(draft.total)}</span>
+            <span dir="ltr">{nisExact(total)}</span>
           </div>
         </div>
       )}

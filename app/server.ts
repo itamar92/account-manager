@@ -10,7 +10,7 @@ import { getSetting } from './server/db.js';
 import { backfillBand } from './server/band.js';
 import { refreshAllPrivate } from './server/showPrivacy.js';
 import {
-  backfillMemberPayments, backfillSupplierPayments, pruneOrphanPayments,
+  backfillMemberPayments, backfillSupplierPayments, pruneOrphanPayments, repriceOpenPaymentsForVat,
 } from './server/supplierPayments.js';
 import { backfillSupplierAliases } from './server/supplierNames.js';
 import { seedBuiltinTemplates } from './server/quotes.js';
@@ -38,6 +38,8 @@ backfillSupplierPayments();
 // And the members' shares of every show already settled with them: their invoices are owed
 // to the books exactly as a supplier's are, and were the larger half nobody was counting.
 backfillMemberPayments();
+// Members already registered as מורשה: their open payments gain the מע"מ their invoices carry.
+repriceOpenPaymentsForVat();
 // Cheap, and a payment covering nothing would otherwise sit in the queue for ever.
 pruneOrphanPayments();
 // Moves the invoice names off the supplier's free-text column into the table that can be

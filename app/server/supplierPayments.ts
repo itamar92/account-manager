@@ -17,7 +17,7 @@
  * not deductible, and the מע"מ inside it cannot be reclaimed. That is why the queue reports
  * shekels rather than a count of chores.
  */
-import { db, uuid, getSetting, setSetting } from './db.js';
+import { db, uuid, getSetting, setSetting, getVatPercent } from './db.js';
 import { expenseRowForEvent, recomputeEvent } from './band.js';
 import { allRoles, isAssignmentRole, roleName, roleNames } from './supplierRoles.js';
 import {
@@ -80,6 +80,18 @@ export interface OpenLine {
 
 /** What a member's share of one show is called wherever a cost line would name its role. */
 const SHARE_LABEL = 'חלוקת רווח';
+
+/**
+ * The מע"מ a payment to this payee is grossed up by. A cost line and a share are pre-VAT
+ * figures; an עוסק מורשה invoices them plus מע"מ, and the transfer and the document that comes
+ * back are both that larger figure — which is the one a document is matched against.
+ */
+export const payeeVatPercent = (payee: Pick<Payee, 'charges_vat'> | undefined): number =>
+  payee?.charges_vat ? getVatPercent() : 0;
+
+/** A pre-VAT figure with the payment's מע"מ on top. */
+export const grossOf = (net: number, vatPercent: number): number =>
+  round2(net + round2((net * (Number(vatPercent) || 0)) / 100));
 
 const daysBetween = (from: string, to: string): number =>
   Math.round((Date.parse(to) - Date.parse(from)) / 86400000);
@@ -293,15 +305,16 @@ export const recordPayment = db.transaction((input: RecordPaymentInput): any => 
   }
 
   const id = uuid();
-  const amount = round2(lines.reduce((sum, l) => sum + l.amount, 0));
+  const vatPercent = payeeVatPercent(payee);
+  const amount = grossOf(round2(lines.reduce((sum, l) => sum + l.amount, 0)), vatPercent);
   const columns = payeeColumns(payee);
   db.prepare(
     `INSERT INTO supplier_payments
-       (id, supplier_id, member_key, date, amount, method, notes, expects_invoice, resolution, source)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (id, supplier_id, member_key, date, amount, vat_percent, method, notes, expects_invoice, resolution, source)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     id, columns.supplier_id, columns.member_key,
-    input.date || today(), amount, input.method || null, input.notes || null,
+    input.date || today(), amount, vatPercent, input.method || null, input.notes || null,
     (input.expects_invoice ?? payee.expects_invoice) ? 1 : 0,
     input.resolution ?? null, input.source || 'manual'
   );
@@ -510,7 +523,45 @@ function refreshPaymentAmount(paymentId: string) {
     db.prepare('DELETE FROM supplier_payments WHERE id = ?').run(paymentId);
     return;
   }
-  db.prepare('UPDATE supplier_payments SET amount = ? WHERE id = ?').run(round2(row.total), paymentId);
+  db.prepare('UPDATE supplier_payments SET amount = ROUND(? + ROUND(? * vat_percent / 100.0, 2), 2) WHERE id = ?')
+    .run(round2(row.total), round2(row.total), paymentId);
+}
+
+/**
+ * Re-prices a payee's payments that are still waiting for a document, after their business type
+ * changed: a supplier just marked מורשה is owed — and will invoice — the fee plus מע"מ, and their
+ * open payments have to say so or no document of theirs will ever match. A payment that already
+ * has a document against it, or was closed some other way, is history and is left as it was.
+ */
+export const repricePayeePayments = db.transaction((ref: { kind: PayeeKind; id: string }): number => {
+  const payee = listPayees().find((p) => p.kind === ref.kind && p.id === ref.id);
+  if (!payee) return 0;
+  const vatPercent = payeeVatPercent(payee);
+  const column = ref.kind === 'member' ? 'member_key' : 'supplier_id';
+  const rows = db
+    .prepare(
+      `SELECT p.id FROM supplier_payments p
+        WHERE p.${column} = ? AND p.resolution IS NULL AND p.vat_percent != ?
+          AND NOT EXISTS (SELECT 1 FROM supplier_payment_docs d WHERE d.payment_id = p.id)`
+    )
+    .all(ref.id, vatPercent) as Array<{ id: string }>;
+  for (const row of rows) {
+    db.prepare('UPDATE supplier_payments SET vat_percent = ? WHERE id = ?').run(vatPercent, row.id);
+    refreshPaymentAmount(row.id);
+  }
+  return rows.length;
+});
+
+/**
+ * Once, after payments learned about מע"מ: every member already registered as מורשה has open
+ * payments recorded at the bare share, which their invoices (share + מע"מ) can never match.
+ */
+export function repriceOpenPaymentsForVat(): number {
+  if (getSetting('supplier_payments_vat_v1', '') === 'done') return 0;
+  let changed = 0;
+  for (const payee of listPayees()) changed += repricePayeePayments({ kind: payee.kind, id: payee.id });
+  setSetting('supplier_payments_vat_v1', 'done');
+  return changed;
 }
 
 // ============================== documents ==============================
@@ -869,9 +920,9 @@ export function searchDocuments(paymentId: string, query: string, limit = 40): a
  * Beyond doubt means two things at once: the supplier was resolved by something certain — an
  * identity, or an invoice name a person has tied to them — rather than by two strings looking
  * alike, and what the document has left to give is what the payment still has open. Gross is
- * the side that matches — a show's cost lines are entered including מע"מ (`vat_summary`
- * restates what is inside them rather than adding to it), so `expenses.total` is the
- * comparable figure and `expenses.amount` would be short by the VAT on every מורשה supplier.
+ * the side that matches: `expenses.total` is what the supplier invoiced, and a payment to an
+ * עוסק מורשה carries the מע"מ on top of its pre-VAT cost lines (see `payeeVatPercent`), so the
+ * two figures are the same money.
  *
  * Everything softer than that is returned as a suggestion for a person to confirm. A wrong
  * link is worse than an unmatched row: it closes a queue item that should still be open and
@@ -925,9 +976,18 @@ export function getPayment(id: string, payees?: Map<string, Payee>): any {
   const payee = ref
     ? (payees || payeesByKey()).get(payeeKey(ref.kind, ref.id))
     : undefined;
+  const amount = round2(Number(payment.amount) || 0);
+  const net = round2(
+    (db.prepare('SELECT COALESCE(SUM(amount), 0) AS n FROM supplier_payment_lines WHERE payment_id = ?').get(id) as { n: number }).n
+  );
   return {
     ...payment,
     expects_invoice: !!payment.expects_invoice,
+    vat_percent: Number(payment.vat_percent) || 0,
+    /** The lines' pre-VAT total, and the מע"מ on top that makes up `amount`. */
+    net_amount: net,
+    vat_amount: round2(Math.max(0, amount - net)),
+    payee_business_type: payee?.business_type ?? null,
     payee_kind: ref?.kind ?? null,
     payee_id: ref?.id ?? null,
     payee_key: ref ? payeeKey(ref.kind, ref.id) : null,
@@ -935,9 +995,9 @@ export function getPayment(id: string, payees?: Map<string, Payee>): any {
     // they are, so a member's payment reads as naturally in the queue as a supplier's.
     supplier_name: payee?.name ?? '?',
     payee_name: payee?.name ?? '?',
-    amount: round2(Number(payment.amount) || 0),
+    amount,
     documented,
-    missing: round2(Math.max(0, round2(Number(payment.amount) || 0) - documented)),
+    missing: round2(Math.max(0, amount - documented)),
     doc_status: paymentStatus(payment, documented),
     lines: paymentLines(id),
     docs: paymentDocs(id),
@@ -990,8 +1050,16 @@ export function invoiceQueue(vatPercent: number): {
   // does not record — so the estimate assumes they all do. Erring high is the right direction
   // for a figure whose only job is to say whether chasing these documents is worth an
   // afternoon; erring low would quietly argue for ignoring them.
-  const rate = vatPercent / 100;
-  const vat = rows.reduce((sum, row) => sum + (row.missing * rate) / (1 + rate), 0);
+  //
+  // Now that payees record it, a payee known to charge none (פטור, לא רשום) is left out, and
+  // one known to charge it is counted at the rate its payment was grossed up by. Only a
+  // supplier nobody has classified yet is still assumed to charge it.
+  const vat = rows.reduce((sum, row) => {
+    const type = row.payee_business_type;
+    if (type === 'patur' || type === 'none') return sum;
+    const rate = (row.vat_percent || vatPercent) / 100;
+    return sum + (row.missing * rate) / (1 + rate);
+  }, 0);
 
   return {
     rows,

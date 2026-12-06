@@ -273,8 +273,14 @@ function PaymentDetail({ payment, isOwner, act, onPick }: {
             <span className="num">{nis(line.amount)}</span>
           </Link>
         ))}
+        {payment.vat_amount > 0 && (
+          <div className="flex items-center justify-between pt-1 text-sm text-muted">
+            <span>מע״מ {payment.vat_percent}%</span>
+            <span className="num">{nisExact(payment.vat_amount)}</span>
+          </div>
+        )}
         <div className="flex items-center justify-between pt-1 font-bold text-sm">
-          <span>סה״כ הועבר</span>
+          <span>סה״כ הועבר{payment.vat_amount > 0 ? ' כולל מע״מ' : ''}</span>
           <span className="num">{nisExact(payment.amount)}</span>
         </div>
         {payment.notes && <p className="text-xs text-faint">{payment.notes}</p>}
@@ -553,6 +559,8 @@ export function PaySupplierModal({ open, suppliers, initialSupplierId, onClose, 
   const [payees, setPayees] = useState<any[]>([]);
   const [payeeKey, setPayeeKey] = useState('');
   const [lines, setLines] = useState<any[]>([]);
+  const [vatPercent, setVatPercent] = useState(0);
+  const [businessType, setBusinessType] = useState<string | null>(null);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
   const [method, setMethod] = useState('');
@@ -576,6 +584,8 @@ export function PaySupplierModal({ open, suppliers, initialSupplierId, onClose, 
     get(`/band/payees/${kind}/${encodeURIComponent(id)}/open-lines`)
       .then((d) => {
         setLines(d.lines);
+        setVatPercent(Number(d.vat_percent) || 0);
+        setBusinessType(d.business_type ?? null);
         // Shows already played are pre-ticked; a fee sitting on next month's gig is money the
         // band will owe rather than money it owes, so paying it is a deliberate extra click.
         setPicked(new Set(d.lines.filter((l: any) => !l.upcoming).map(lineKey)));
@@ -590,7 +600,11 @@ export function PaySupplierModal({ open, suppliers, initialSupplierId, onClose, 
   });
 
   const chosen = lines.filter((l) => picked.has(lineKey(l)));
-  const total = chosen.reduce((sum, l) => sum + (Number(l.amount) || 0), 0);
+  // The lines are pre-VAT; an עוסק מורשה is paid them plus מע"מ — mirrors grossOf on the server.
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  const net = round2(chosen.reduce((sum, l) => sum + (Number(l.amount) || 0), 0));
+  const vat = round2((net * vatPercent) / 100);
+  const total = round2(net + vat);
   const payee = payees.find((p) => p.key === payeeKey);
 
   const save = async (e: React.FormEvent) => {
@@ -679,12 +693,28 @@ export function PaySupplierModal({ open, suppliers, initialSupplierId, onClose, 
                 </label>
               );
             })}
+            {vatPercent > 0 && (
+              <>
+                <div className="flex items-center justify-between pt-2 text-sm text-muted">
+                  <span>סה״כ לפני מע״מ</span>
+                  <span className="num">{nisExact(net)}</span>
+                </div>
+                <div className="flex items-center justify-between text-sm text-muted">
+                  <span>מע״מ {vatPercent}% (עוסק מורשה)</span>
+                  <span className="num">{nisExact(vat)}</span>
+                </div>
+              </>
+            )}
             <div className="flex items-center justify-between pt-2 font-bold">
-              <span>סה״כ להעברה</span>
+              <span>סה״כ להעברה{vatPercent > 0 ? ' כולל מע״מ' : ''}</span>
               <span className="num">{nisExact(total)}</span>
             </div>
             <p className="text-[12px] text-faint">
               הסכום הוא סכום השורות המסומנות בדיוק, ולכן אינו ניתן להקלדה.
+              {businessType === 'patur' && ' עוסק פטור — ללא מע״מ.'}
+              {payee?.kind === 'supplier' && !businessType && (
+                <span className="text-warn"> לא הוגדר לספק אם הוא עוסק מורשה או פטור — הסכום נרשם ללא מע״מ. אפשר להגדיר בכרטיס הספק.</span>
+              )}
             </p>
           </div>
         )}
