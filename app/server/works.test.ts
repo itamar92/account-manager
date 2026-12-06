@@ -45,3 +45,23 @@ test('the to-bill figures count only jobs whose date has arrived', () => {
   assert.equal(client.unpaid_total, 236);
   assert.equal(client.upcoming_count, 1);
 });
+
+test('cancelling an invoice drops the lines Morning mirrored from it and releases the jobs billed here', async () => {
+  const { setInvoiceStatus } = await import('./invoiceService.js');
+  db.prepare(
+    `INSERT INTO invoices (id, number, doc_type, client_id, date, subtotal, vat_amount, total, status, external_id, source)
+     VALUES ('inv-x', '9001', 305, 'c1', ?, 200, 36, 236, 'issued', 'ext-x', 'morning')`
+  ).run(shift(-5));
+  const add = db.prepare(
+    `INSERT INTO works (id, client_id, date, description, amount, vat_amount, total, status, invoice_id, source)
+     VALUES (?, 'c1', ?, ?, 100, 18, 118, 'invoiced', 'inv-x', ?)`
+  );
+  add.run('mirrored', shift(-5), 'line from the document', 'morning');
+  add.run('own-job', shift(-5), 'job billed from the app', 'app');
+
+  setInvoiceStatus('inv-x', 'cancelled');
+
+  const rows = db.prepare("SELECT id, status, invoice_id FROM works WHERE id IN ('mirrored','own-job')").all() as any[];
+  assert.deepEqual(rows, [{ id: 'own-job', status: 'unpaid', invoice_id: null }]);
+  db.prepare("DELETE FROM works WHERE id = 'own-job'").run();
+});

@@ -1647,6 +1647,12 @@ addColumnIfMissing('ticket_sources', 'calendar_words', 'TEXT');
 addColumnIfMissing('band_event_ticket_links', 'calendar_event_id', 'TEXT');
 addColumnIfMissing('band_event_ticket_links', 'calendar_title', 'TEXT');
 
+// Lines the Morning sync mirrored from a document that was later cancelled used to be released
+// to the unpaid pool rather than removed with it, and sat under «עבודות שטרם חויבו» as money
+// still to bill. A Morning line with no invoice has nothing left behind it: a Morning document
+// can only be credited, never deleted, so its lines lose their invoice only that way.
+db.prepare("DELETE FROM works WHERE source = 'morning' AND invoice_id IS NULL AND status = 'unpaid'").run();
+
 seedDefaultCalendarRules();
 
 export const uuid = () => randomUUID();

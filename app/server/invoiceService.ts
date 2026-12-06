@@ -152,6 +152,20 @@ export function createInvoice(input: CreateInvoiceInput) {
   return tx();
 }
 
+/**
+ * What happens to an invoice's works when the invoice is cancelled.
+ *
+ * A work billed from here goes back to the unpaid pool, so the job can be invoiced again.
+ * A work the Morning sync created *from* the document (`source = 'morning'`) was never a job of
+ * its own — it is the document's line, mirrored — so it goes with the document. Releasing it
+ * put a credited invoice's lines back under «עבודות שטרם חויבו» as money still to bill, and a
+ * corrected invoice issued in Morning brings its own lines with it anyway.
+ */
+export function releaseWorksOfCancelledInvoice(invoiceId: string) {
+  db.prepare("DELETE FROM works WHERE invoice_id = ? AND source = 'morning'").run(invoiceId);
+  db.prepare("UPDATE works SET status = 'unpaid', invoice_id = NULL WHERE invoice_id = ?").run(invoiceId);
+}
+
 /** Marking an invoice paid cascades to all works bound to it. */
 export function setInvoiceStatus(invoiceId: string, status: 'issued' | 'paid' | 'cancelled', paidDate?: string) {
   const tx = db.transaction(() => {
@@ -168,8 +182,7 @@ export function setInvoiceStatus(invoiceId: string, status: 'issued' | 'paid' | 
       db.prepare("UPDATE works SET status = 'paid' WHERE invoice_id = ?").run(invoiceId);
     } else if (status === 'cancelled') {
       db.prepare("UPDATE invoices SET status = 'cancelled', paid_date = NULL WHERE id = ?").run(invoiceId);
-      // Release works back to the unpaid pool so they can be re-invoiced.
-      db.prepare("UPDATE works SET status = 'unpaid', invoice_id = NULL WHERE invoice_id = ?").run(invoiceId);
+      releaseWorksOfCancelledInvoice(invoiceId);
     } else {
       db.prepare("UPDATE invoices SET status = 'issued', paid_date = NULL WHERE id = ?").run(invoiceId);
       db.prepare("UPDATE works SET status = 'invoiced' WHERE invoice_id = ?").run(invoiceId);

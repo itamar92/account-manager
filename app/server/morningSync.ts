@@ -4,7 +4,7 @@ import {
   ISSUABLE_DOC_TYPES, issuableDocTypeOptions, requiresPayment,
   PAYMENT_TYPE, PAYMENT_TYPES, paymentTypeOptions,
 } from './docTypes.js';
-import { computeDueDate, createInvoice } from './invoiceService.js';
+import { computeDueDate, createInvoice, releaseWorksOfCancelledInvoice } from './invoiceService.js';
 import { getBusinessDetails, type BusinessDetails } from './business.js';
 import {
   createDocument, documentUrl, getDocument, isMorningConfigured, MorningError, searchAllDocuments, type MorningDocument,
@@ -219,7 +219,7 @@ function upsertDocument(doc: MorningDocument, today: string): 'created' | 'updat
 /** Keeps an invoice's works in step with a status change that came from Morning. */
 function syncWorkStatuses(invoiceId: string, status: 'issued' | 'paid' | 'cancelled') {
   if (status === 'cancelled') {
-    db.prepare("UPDATE works SET status = 'unpaid', invoice_id = NULL WHERE invoice_id = ?").run(invoiceId);
+    releaseWorksOfCancelledInvoice(invoiceId);
   } else {
     db.prepare('UPDATE works SET status = ? WHERE invoice_id = ?').run(
       status === 'paid' ? 'paid' : 'invoiced',
