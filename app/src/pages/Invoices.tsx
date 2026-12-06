@@ -10,18 +10,21 @@ import { MorningIssueModal } from './MorningIssueModal';
 
 export function Invoices() {
   const [invoices, setInvoices] = useState<any[]>([]);
-  const [statusFilter, setStatusFilter] = useState('');
+  const [searchParams, setSearchParams] = useSearchParams();
+  // A link can open the page on one status — «לגבייה» in מה דורש טיפול opens it on «באיחור».
+  const [statusFilter, setStatusFilter] = useState(() => searchParams.get('status') ?? '');
   const [search, setSearch] = useState('');
+  const overdue = statusFilter === 'overdue';
   // Opens on the year you are working in; older years are a deliberate step back.
   const period = usePeriodFilter();
   const [detail, setDetail] = useState<any | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [issuing, setIssuing] = useState(false);
-  const [searchParams, setSearchParams] = useSearchParams();
 
   const load = () => {
-    const qs = period.params();
+    // «באיחור» spans every year: the oldest late invoice is the one most worth chasing.
+    const qs = overdue ? new URLSearchParams() : period.params();
     if (statusFilter) qs.set('status', statusFilter);
     return get(`/invoices?${qs}`)
       .then((d) => setInvoices(d.invoices))
@@ -83,24 +86,30 @@ export function Invoices() {
   const open = invoices.filter((inv) => inv.status === 'issued');
   const openCount = open.length;
   const openTotal = open.reduce((sum, inv) => sum + (Number(inv.total) || 0), 0);
+  const lateTotal = invoices.reduce((sum, inv) => sum + (Number(inv.outstanding) || 0), 0);
 
   return (
     <div className="space-y-4">
       <PageHeader
         title="חשבוניות"
-        sub={<><span className="num">{openCount}</span> פתוחות · <span className="num">{nis(openTotal)}</span> ממתין להתקבל</>}
+        sub={overdue
+          ? <><span className="num">{invoices.length}</span> באיחור תשלום · <span className="num">{nis(lateTotal)}</span> לגבייה</>
+          : <><span className="num">{openCount}</span> פתוחות · <span className="num">{nis(openTotal)}</span> ממתין להתקבל</>}
         actions={<SyncButton service="morning" onError={setError} onDone={setNotice} reload={load} />}
       />
 
       <FilterBar>
         <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className={filterClass}>
           <option value="">כל הסטטוסים</option>
+          <option value="overdue">באיחור תשלום</option>
           <option value="issued">פתוחות</option>
           <option value="paid">שולמו</option>
           <option value="cancelled">בוטלו</option>
         </select>
-        <PeriodSelect year={period.year} month={period.month}
-          onYearChange={period.setYear} onMonthChange={period.setMonth} />
+        {overdue
+          ? <span className="text-sm text-muted self-center">כל השנים</span>
+          : <PeriodSelect year={period.year} month={period.month}
+              onYearChange={period.setYear} onMonthChange={period.setMonth} />}
         <SearchInput value={search} onChange={setSearch} placeholder="חיפוש לפי לקוח או מספר…" className="flex-1 min-w-[10rem] sm:max-w-xs" />
       </FilterBar>
 
@@ -108,7 +117,7 @@ export function Invoices() {
       {notice && <div className="text-sm text-pos bg-pos-soft rounded-xl px-4 py-2.5 whitespace-pre-line">{notice}</div>}
 
       <DataTable
-        empty="אין חשבוניות"
+        empty={overdue ? 'אין חשבוניות באיחור' : 'אין חשבוניות'}
         rows={visible}
         rowKey={(inv) => inv.id}
         onRowClick={(inv) => openDetail(inv.id)}
@@ -129,6 +138,13 @@ export function Invoices() {
           { key: 'date', header: 'תאריך', sortValue: (inv) => inv.date, className: 'whitespace-nowrap', render: (inv) => inv.date },
           { key: 'client', header: 'לקוח', mobile: 'title', sortValue: (inv) => inv.client_name, className: 'font-medium', render: (inv) => inv.client_name },
           { key: 'total', header: 'סכום', sortValue: (inv) => inv.total, className: 'font-medium', render: (inv) => nis(inv.total) },
+          // In «באיחור» what matters is what is still owed and for how long — the figures the
+          // inbox summed — so they get columns of their own.
+          ...(overdue ? [
+            { key: 'due', header: 'לתשלום עד', sortValue: (inv: any) => inv.due_date, className: 'whitespace-nowrap', render: (inv: any) => inv.due_date },
+            { key: 'late', header: 'ימי איחור', sortValue: (inv: any) => inv.days_late || 0, className: 'text-neg font-medium', render: (inv: any) => inv.days_late },
+            { key: 'outstanding', header: 'יתרה לגבייה', sortValue: (inv: any) => inv.outstanding, className: 'font-medium text-neg', render: (inv: any) => nis(inv.outstanding) },
+          ] : []),
           { key: 'status', header: 'סטטוס', sortValue: (inv) => inv.status, render: (inv) => <StatusBadge status={inv.status} /> },
           { key: 'works', header: 'שורות', sortValue: (inv) => inv.works_count || 0, className: 'text-muted', render: (inv) => inv.works_count || '—' },
           {

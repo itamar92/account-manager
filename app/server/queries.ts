@@ -49,6 +49,19 @@ export const outstandingSql = (alias = '') => {
                 ELSE 0 END)`;
 };
 
+/**
+ * An invoice the client is late on, as SQL: a receivable past its due date with money still
+ * outstanding. «מה דורש טיפול» counts these and the invoices page lists them under «באיחור»,
+ * both from this one fragment, so the button and the list it opens can never disagree.
+ * Binds one parameter: today, as `?` or under the name given.
+ */
+export const overdueInvoiceSql = (alias = '', today = '?') => {
+  const col = alias ? `${alias}.` : '';
+  return `(${col}due_date IS NOT NULL AND ${col}due_date < ${today}
+           AND ${col}doc_type IN (${RECEIVABLE_DOC_TYPES_SQL})
+           AND ${outstandingSql(alias)} > 0)`;
+};
+
 export interface ListRange {
   from?: string;
   to?: string;
@@ -112,18 +125,30 @@ export function listWorks(
  * revenue — the two facts every caller has to know before adding a column of totals up.
  */
 export function listInvoices(filters: ListRange & { status?: string } = {}) {
+  const today = new Date().toISOString().slice(0, 10);
+  // What is still owed and how late it is travel with every row, so the «באיחור» view can
+  // show the figure the inbox summed rather than what the document was written for.
   let sql = `SELECT i.*, c.name AS client_name,
-               (SELECT COUNT(*) FROM works w WHERE w.invoice_id = i.id) AS works_count
+               (SELECT COUNT(*) FROM works w WHERE w.invoice_id = i.id) AS works_count,
+               ${outstandingSql('i')} AS outstanding,
+               CASE WHEN i.due_date IS NOT NULL AND i.due_date < @today
+                    THEN CAST(julianday(@today) - julianday(i.due_date) AS INTEGER) END AS days_late
              FROM invoices i JOIN clients c ON c.id = i.client_id`;
-  const params: any[] = [];
+  const params: Record<string, string> = { today };
   const where: string[] = [];
-  if (filters.status) { where.push('i.status = ?'); params.push(filters.status); }
-  if (filters.from) { where.push('i.date >= ?'); params.push(filters.from); }
-  if (filters.to) { where.push('i.date <= ?'); params.push(filters.to); }
+  // «באיחור» is not a stored status but the inbox's own reading of the books; it ignores the
+  // period, since an invoice from two years ago is the one most worth chasing.
+  const overdue = filters.status === 'overdue';
+  if (overdue) where.push(overdueInvoiceSql('i', '@today'));
+  else {
+    if (filters.status) { where.push('i.status = @status'); params.status = filters.status; }
+    if (filters.from) { where.push('i.date >= @from'); params.from = filters.from; }
+    if (filters.to) { where.push('i.date <= @to'); params.to = filters.to; }
+  }
   if (where.length) sql += ` WHERE ${where.join(' AND ')}`;
-  sql += ' ORDER BY i.date DESC, i.created_at DESC';
+  sql += overdue ? ' ORDER BY i.due_date, i.date' : ' ORDER BY i.date DESC, i.created_at DESC';
 
-  return (db.prepare(sql).all(...params) as any[]).map((inv) => ({
+  return (db.prepare(sql).all(params) as any[]).map((inv) => ({
     ...inv,
     doc_type_label: DOC_TYPE_LABELS[inv.doc_type] ?? null,
     is_revenue: isRevenueDoc(inv.doc_type),

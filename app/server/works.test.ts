@@ -65,3 +65,26 @@ test('cancelling an invoice drops the lines Morning mirrored from it and release
   assert.deepEqual(rows, [{ id: 'own-job', status: 'unpaid', invoice_id: null }]);
   db.prepare("DELETE FROM works WHERE id = 'own-job'").run();
 });
+
+test('the «באיחור» invoice list is exactly what the inbox counts, across every year', async () => {
+  const { listInvoices } = await import('./queries.js');
+  const { inboxItems } = await import('./routes.js');
+  const add = db.prepare(
+    `INSERT INTO invoices (id, number, doc_type, client_id, date, due_date, subtotal, vat_amount, total, status, open_amount)
+     VALUES (?, ?, 305, 'c1', ?, ?, 100, 18, 118, ?, ?)`
+  );
+  add.run('late-old', 'L1', '2024-01-10', '2024-02-10', 'issued', null);
+  add.run('late-part', 'L2', shift(-60), shift(-30), 'issued', 50);
+  add.run('not-due', 'L3', shift(-5), shift(10), 'issued', null);
+  add.run('late-cancelled', 'L4', shift(-90), shift(-60), 'cancelled', null);
+  add.run('late-paid', 'L5', shift(-90), shift(-60), 'paid', 0);
+
+  const late = listInvoices({ status: 'overdue', from: shift(-1), to: shift(0) }) as any[];
+  assert.deepEqual(late.map((i) => i.id), ['late-old', 'late-part']);
+  assert.equal(late[1].outstanding, 50);
+  assert.equal(late[1].days_late, 30);
+
+  const inbox = inboxItems().overdueInvoices;
+  assert.equal(inbox.count, late.length);
+  assert.equal(inbox.oldest.id, 'late-old');
+});

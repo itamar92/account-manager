@@ -78,7 +78,7 @@ import {
 import {
   isExpenseBasis, isPeriodKey, overview, recognitionRates, setRecognitionRates,
 } from './overview.js';
-import { chargeableWorkSql, listClients, listInvoices, listWorks, outstandingSql, workToday } from './queries.js';
+import { chargeableWorkSql, listClients, listInvoices, listWorks, outstandingSql, overdueInvoiceSql, workToday } from './queries.js';
 import { agentStatus, ping as agentPing } from './agentClient.js';
 import { AgentConfigError, agentConfigView, saveAgentConfig } from './agentConfig.js';
 import { appIdentity, opsConfigured, parseStatus, runOps } from './opsClient.js';
@@ -344,9 +344,7 @@ export function inboxItems() {
     `SELECT i.id, i.number, i.date, i.due_date, ${outstandingSql('i')} AS total, c.name AS client_name,
             CAST(julianday(?) - julianday(i.due_date) AS INTEGER) AS days_late
      FROM invoices i JOIN clients c ON c.id = i.client_id
-     WHERE i.due_date IS NOT NULL AND i.due_date < ?
-       AND i.doc_type IN (${RECEIVABLE_DOC_TYPES_SQL})
-       AND ${outstandingSql('i')} > 0
+     WHERE ${overdueInvoiceSql('i')}
      ORDER BY i.due_date`
   ).all(today, today) as any[];
 

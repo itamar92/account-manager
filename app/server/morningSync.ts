@@ -1,6 +1,6 @@
 import { db, uuid, getVatPercent, getMorningSyncDays, setSetting, getSetting } from './db.js';
 import {
-  REVENUE_DOC_TYPES, CREDIT_DOC_TYPES, isRevenueDoc, DOC_TYPE,
+  REVENUE_DOC_TYPES, RECEIVABLE_DOC_TYPES_SQL, CREDIT_DOC_TYPES, isRevenueDoc, DOC_TYPE,
   ISSUABLE_DOC_TYPES, issuableDocTypeOptions, requiresPayment,
   PAYMENT_TYPE, PAYMENT_TYPES, paymentTypeOptions,
 } from './docTypes.js';
@@ -10,6 +10,7 @@ import {
   createDocument, documentUrl, getDocument, isMorningConfigured, MorningError, searchAllDocuments, type MorningDocument,
 } from './morningClient.js';
 import { expensesStatus } from './morningExpenses.js';
+import { outstandingSql } from './queries.js';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
@@ -132,19 +133,37 @@ export async function pullFromMorning(options: { days?: number } = {}): Promise<
 const STALE_REFRESH_LIMIT = 100;
 
 /**
+ * Which out-of-window open documents to re-read, in the order they matter.
+ *
+ * First the ones the app is chasing: a receivable with money outstanding, oldest due date first.
+ * That is the list «מה דורש טיפול» and the collection reminders are built from, and an invoice
+ * cancelled or paid in Morning long after it was issued is exactly what sits there wrongly.
+ * Newest-first used to put the oldest of them past the limit as soon as more than a hundred
+ * documents were open — old חשבון עסקה documents stay open in Morning for good — so the
+ * cancellation of a two-year-old invoice never reached it. The rest follow, newest first.
+ */
+export function staleRefreshIds(seen: Set<string>, limit = STALE_REFRESH_LIMIT): string[] {
+  const rows = db
+    .prepare(
+      `SELECT external_id FROM invoices i
+       WHERE external_id IS NOT NULL AND external_id != '' AND status = 'issued'
+       ORDER BY (doc_type IN (${RECEIVABLE_DOC_TYPES_SQL}) AND ${outstandingSql('i')} > 0) DESC,
+                CASE WHEN doc_type IN (${RECEIVABLE_DOC_TYPES_SQL}) AND ${outstandingSql('i')} > 0
+                     THEN COALESCE(due_date, date) END ASC,
+                date DESC
+       LIMIT ?`
+    )
+    .all(limit + seen.size) as Array<{ external_id: string }>;
+  return rows.map((r) => r.external_id).filter((id) => !seen.has(id)).slice(0, limit);
+}
+
+/**
  * The documents this app still shows as open that the date-window search did not return,
  * read one by one from Morning so a payment or a cancellation made since reaches them.
  * A document Morning no longer answers for is skipped, not treated as an error.
  */
 async function fetchStaleOpenDocuments(seen: Set<string>): Promise<MorningDocument[]> {
-  const rows = db
-    .prepare(
-      `SELECT external_id FROM invoices
-       WHERE external_id IS NOT NULL AND external_id != '' AND status = 'issued'
-       ORDER BY date DESC LIMIT ?`
-    )
-    .all(STALE_REFRESH_LIMIT + seen.size) as Array<{ external_id: string }>;
-  const ids = rows.map((r) => r.external_id).filter((id) => !seen.has(id)).slice(0, STALE_REFRESH_LIMIT);
+  const ids = staleRefreshIds(seen);
 
   const out: MorningDocument[] = [];
   for (const id of ids) {

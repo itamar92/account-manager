@@ -45,3 +45,19 @@ test('a payment to an עוסק מורשה is grossed up by VAT; a פטור one i
   assert.equal(payeeVatPercent({ charges_vat: false }), 0);
   assert.ok(payeeVatPercent({ charges_vat: true }) > 0);
 });
+
+test('an old overdue invoice is re-read before newer open documents, even past the limit', async () => {
+  const { db } = await import('./db.js');
+  const { staleRefreshIds } = await import('./morningSync.js');
+  db.prepare("INSERT INTO clients (id, name) VALUES ('stale-c', 'Client')").run();
+  const add = db.prepare(
+    `INSERT INTO invoices (id, number, doc_type, client_id, date, due_date, subtotal, vat_amount, total, status, open_amount, external_id, source)
+     VALUES (?, ?, ?, 'stale-c', ?, ?, 100, 18, 118, 'issued', ?, ?, 'morning')`
+  );
+  // Five newer documents with nothing outstanding, then one old invoice still owed in full.
+  for (let i = 0; i < 5; i++) add.run(`new-${i}`, `N${i}`, 300, `2026-0${i + 1}-01`, null, 0, `ext-new-${i}`);
+  add.run('old', 'O1', 305, '2025-03-01', '2025-04-01', 118, 'ext-old');
+
+  assert.deepEqual(staleRefreshIds(new Set(), 3), ['ext-old', 'ext-new-4', 'ext-new-3']);
+  assert.deepEqual(staleRefreshIds(new Set(['ext-old']), 1), ['ext-new-4']);
+});

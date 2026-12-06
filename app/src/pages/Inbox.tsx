@@ -66,7 +66,7 @@ export function Inbox() {
         sub: oldest
           ? `הוותיקה — ${oldest.client_name}, ${oldest.days_late} ימים · ${nis(oldest.total)}`
           : 'ממתינות לגבייה',
-        amount: od.total, cta: 'לגבייה', to: '/invoices?status=issued',
+        amount: od.total, cta: 'לגבייה', to: '/invoices?status=overdue',
       });
     }
     if (uw.count) {
