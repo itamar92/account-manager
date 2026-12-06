@@ -78,6 +78,11 @@ test('the «באיחור» invoice list is exactly what the inbox counts, across
   add.run('not-due', 'L3', shift(-5), shift(10), 'issued', null);
   add.run('late-cancelled', 'L4', shift(-90), shift(-60), 'cancelled', null);
   add.run('late-paid', 'L5', shift(-90), shift(-60), 'paid', 0);
+  // A חשבון עסקה Morning closed still reports its full open amount.
+  db.prepare(
+    `INSERT INTO invoices (id, number, doc_type, client_id, date, due_date, subtotal, vat_amount, total, status, open_amount)
+     VALUES ('closed-proforma', 'L6', 300, 'c1', ?, ?, 100, 18, 118, 'paid', 118)`
+  ).run(shift(-90), shift(-60));
 
   const late = listInvoices({ status: 'overdue', from: shift(-1), to: shift(0) }) as any[];
   assert.deepEqual(late.map((i) => i.id), ['late-old', 'late-part']);
