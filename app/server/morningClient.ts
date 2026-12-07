@@ -386,7 +386,7 @@ export interface CreateDocumentInput {
   clientId?: string;
   clientEmails?: string[];
   clientTaxId?: string;
-  lines: Array<{ description: string; price: number; quantity?: number }>;
+  lines: Array<{ description: string; price: number; quantity?: number; /** מק"ט */ catalogNum?: string }>;
   date?: string;
   dueDate?: string;
   /** "שם המסמך" — the subject line printed at the head of the document. */
@@ -431,6 +431,7 @@ export async function createDocument(input: CreateDocumentInput): Promise<Mornin
     ...(input.dueDate ? { dueDate: input.dueDate } : {}),
     ...(input.description ? { description: input.description } : {}),
     income: input.lines.map((l) => ({
+      ...(l.catalogNum ? { catalogNum: l.catalogNum } : {}),
       description: l.description,
       quantity: l.quantity ?? 1,
       price: l.price,

@@ -1005,6 +1005,10 @@ addColumnIfMissing('band_events', 'calendar_description', 'TEXT');
 // The event's title exactly as the calendar has it. The stored name drops the rule's keywords
 // («קולדפליי» off «קולדפליי זאפה»), which is right for the books and wrong for a public page.
 addColumnIfMissing('band_events', 'calendar_summary', 'TEXT');
+// Who the show was billed to and with which document — set when the show page issues its
+// חשבון עסקה, so the next show at the same venue opens on the same client. See server/showInvoice.ts.
+addColumnIfMissing('band_events', 'invoice_client_id', 'TEXT');
+addColumnIfMissing('band_events', 'invoice_id', 'TEXT');
 // The same for a calendar work, plus the rule that drew it — the public board lists the works of
 // the personal rules the owner picks — and whether its event said «פרטי».
 addColumnIfMissing('works', 'start_time', 'TEXT');
