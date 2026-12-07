@@ -16,6 +16,7 @@ import {
   buildMorningDraft, buildPendingMorningDraft, issueWorksToMorning, morningStatus,
   pushInvoiceToMorning,
 } from './morningSync.js';
+import { buildShowInvoiceDraft, issueShowInvoice } from './showInvoice.js';
 import {
   expenseCategories, expenseStatusAudit, expensesStatus, expensesSummary, listExpenses,
   pullExpensesFromMorning,
@@ -1351,8 +1352,14 @@ router.get('/band/events/:id', requireAuth, handle((req, res) => {
      FROM band_quotes WHERE show_id = ? AND is_template = 0 ORDER BY (status = 'signed') DESC, created_at DESC`
   ).all(event.id);
 
+  // The document the show was billed with from its own page (server/showInvoice.ts).
+  const invoiceDoc = event.invoice_id
+    ? db.prepare('SELECT i.id, i.number, i.doc_type, i.status, c.name AS client_name FROM invoices i JOIN clients c ON c.id = i.client_id WHERE i.id = ?').get(event.invoice_id) ?? null
+    : null;
+
   res.json({
     event: { ...withShares(event), label: eventLabel(event.venue, event.date), private_detected: detectedPrivate(event) },
+    invoice_doc: invoiceDoc,
     quotes,
     ticket_links: linksForShow(event.id),
     expenses: expense,
@@ -2329,6 +2336,33 @@ router.post('/invoices/issue-to-morning', requireOwner, handleAsync(async (req, 
     paymentType: b.payment_type != null ? parseInt(b.payment_type, 10) : undefined,
     paymentDate: b.payment_date || undefined,
     lines: Array.isArray(b.lines) ? b.lines : undefined,
+  });
+  res.json({ result, invoice });
+}));
+
+/** The issue dialog for a show: the venue's client guessed, the template filled in. */
+router.get('/band/events/:id/invoice-draft', requireOwner, handle((req, res) => {
+  res.json({ draft: buildShowInvoiceDraft(req.params.id) });
+}));
+
+/** Issues the show's document (a חשבון עסקה by default) and links it from the show. */
+router.post('/band/events/:id/issue-invoice', requireOwner, handleAsync(async (req, res) => {
+  const b = req.body || {};
+  const { result, invoice } = await issueShowInvoice(req.params.id, {
+    clientId: b.client_id || undefined,
+    clientName: b.client_name,
+    clientTaxId: b.client_tax_id,
+    docType: b.doc_type != null ? parseInt(b.doc_type, 10) : undefined,
+    date: b.date || undefined,
+    dueDate: b.due_date || undefined,
+    description: b.description,
+    remarks: b.remarks,
+    clientEmail: b.client_email,
+    sendEmail: Boolean(b.send_email),
+    paymentType: b.payment_type != null ? parseInt(b.payment_type, 10) : undefined,
+    paymentDate: b.payment_date || undefined,
+    lines: Array.isArray(b.lines) ? b.lines : undefined,
+    saveTemplate: Boolean(b.save_template),
   });
   res.json({ result, invoice });
 }));

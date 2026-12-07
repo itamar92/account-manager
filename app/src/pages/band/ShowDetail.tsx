@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { clsx } from 'clsx';
-import { FileSignature, Lock, SlidersHorizontal } from 'lucide-react';
+import { FileSignature, FileText, Lock, SlidersHorizontal } from 'lucide-react';
 import { del, get, post, put, nis } from '../../api';
 import { useAuth } from '../../AuthContext';
 import { Button, Empty, Input, Modal, MoneyInput, SelectCell, fieldClass } from '../../ui';
@@ -11,6 +11,7 @@ import {
 } from './shared';
 import { fetchTransferRates, splitTransfer } from './transfer';
 import { TicketLinks } from './TicketLinks';
+import { MorningIssueModal } from '../MorningIssueModal';
 
 /**
  * The cost lines of a show are the band's own list (ספקים וחברים → שורות עלות), read from the
@@ -60,6 +61,8 @@ export function ShowDetail() {
   // arithmetic the calculator runs, so the figure offered here is the one it would give.
   const [transferOpen, setTransferOpen] = useState(false);
   const [transferDraft, setTransferDraft] = useState('');
+  // The חשבון עסקה to the venue, issued in Morning from the figure the report came to.
+  const [invoiceOpen, setInvoiceOpen] = useState(false);
   const { members } = useBandMembers();
 
   const load = () =>
@@ -173,6 +176,12 @@ export function ShowDetail() {
     spent > 0 && outstanding === 0,
     !!event.paid_to_musicians,
   ];
+
+  const played = event.date <= new Date().toISOString().slice(0, 10);
+  const invoiceDoc = data.invoice_doc as
+    | { id: string; number: string; doc_type: number; status: string; client_name: string }
+    | null;
+  const billed = !!invoiceDoc && invoiceDoc.status !== 'cancelled';
 
   const vatNote = gross > income ? `מע"מ ${nis(gross - income)}` : 'טרם הוזן סכום כולל מע"מ';
 
@@ -297,6 +306,17 @@ export function ShowDetail() {
             </div>
           ))}
         </div>
+        {billed && invoiceDoc && (
+          <div className="text-[12.5px] text-muted mt-3.5 pt-3 border-t border-line flex items-center gap-1.5 flex-wrap">
+            <FileText size={13} />
+            <span>
+              {invoiceDoc.doc_type === 300 ? 'חשבון עסקה' : 'מסמך'}{' '}
+              <span className="num font-semibold text-ink">{invoiceDoc.number}</span>
+              {' '}הונפק ל{invoiceDoc.client_name}
+            </span>
+            <Link to={`/invoices?open=${invoiceDoc.id}`} className="text-moon font-semibold hover:underline ms-1">לחשבונית ←</Link>
+          </div>
+        )}
         {event.payment_status === FUND_TRANSFERRED && (
           <div className="text-[12.5px] text-muted mt-3.5 pt-3 border-t border-line">
             {event.fund_transfer_amount == null
@@ -492,6 +512,17 @@ export function ShowDetail() {
       {/* ---- where the show goes next ---- */}
       {isOwner && (
         <div className="flex flex-wrap gap-2.5">
+          {/* A show that has been played is billed from here: the report's figure, to the venue. */}
+          {played && !billed && !moneyReceived(event.payment_status) && (
+            <button
+              disabled={busy}
+              onClick={() => setInvoiceOpen(true)}
+              title={income > 0 ? undefined : 'כדאי להזין קודם את ההכנסה מדוח הספק'}
+              className="flex-1 min-w-[14rem] inline-flex items-center justify-center gap-2 bg-ink text-white rounded-xl py-3.5 text-[15px] font-bold disabled:opacity-60"
+            >
+              <FileText size={17} /> הפקת חשבון עסקה{income > 0 ? ` · ${nis(gross || income)}` : ''}
+            </button>
+          )}
           {!moneyReceived(event.payment_status) && (
             <button
               disabled={busy}
@@ -543,6 +574,13 @@ export function ShowDetail() {
           </button>
         </div>
       )}
+
+      <MorningIssueModal
+        showId={invoiceOpen ? event.id : null}
+        open={invoiceOpen}
+        onClose={() => setInvoiceOpen(false)}
+        onIssued={() => { setInvoiceOpen(false); load(); }}
+      />
 
       {/* How much actually left the private account. It is a draft of the calculator's answer,
           because what the balance has to follow is the transfer that was really made. */}

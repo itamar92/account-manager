@@ -339,7 +339,11 @@ type InvoiceRow = {
   payment_terms_days: number;
 };
 
-type WorkRow = { id: string; date: string; description: string; amount: number; vat_amount: number; total: number };
+export type WorkRow = {
+  id: string; date: string; description: string; amount: number; vat_amount: number; total: number;
+  /** מק"ט — only a show's document line carries one; a work has none. */
+  sku?: string;
+};
 
 /**
  * The works with the dialog's edits applied, VAT recomputed the way a work's own VAT is.
@@ -513,7 +517,7 @@ export interface MorningDraft {
   description: string;
   remarks: string;
   client: { id: string; name: string; email: string; taxId: string; phone: string };
-  lines: Array<{ id: string; date: string; description: string; amount: number; vatAmount: number; total: number }>;
+  lines: Array<{ id: string; sku: string; date: string; description: string; amount: number; vatAmount: number; total: number }>;
   subtotal: number;
   vatAmount: number;
   total: number;
@@ -528,7 +532,7 @@ export interface MorningDraft {
  * The totals are summed from the works rather than read off an invoice row — the two agree
  * by construction, and summing is the one form that also works before there is a row.
  */
-function assembleDraft(base: {
+export function assembleDraft(base: {
   invoiceId: string | null;
   number: string;
   client: { id: string; name: string; email: string | null; taxId: string | null; phone: string | null };
@@ -569,6 +573,7 @@ function assembleDraft(base: {
     },
     lines: works.map((w) => ({
       id: w.id,
+      sku: w.sku || '',
       date: w.date,
       description: w.description,
       amount: w.amount,
@@ -797,7 +802,7 @@ function resolvePayment(
 }
 
 /** The document's own fields, validated before anything is sent to Morning. */
-function resolveDocumentFields(
+export function resolveDocumentFields(
   base: { docType: number; date: string; dueDate: string | null; termsDays: number; clientEmail: string | null },
   options: PushInvoiceOptions
 ) {
@@ -831,7 +836,7 @@ function resolveDocumentFields(
 type DocumentFields = ReturnType<typeof resolveDocumentFields>;
 
 /** The one call that actually issues — both paths reach Morning through here. */
-async function issueDocument(input: {
+export async function issueDocument(input: {
   client: { name: string; taxId: string | null };
   works: WorkRow[];
   fields: DocumentFields;
@@ -849,7 +854,9 @@ async function issueDocument(input: {
     description: fields.description || undefined,
     remarks: fields.remarks || undefined,
     sendEmail: fields.sendEmail,
-    lines: works.map((w) => ({ description: morningLineDescription(w), price: w.amount })),
+    lines: works.map((w) => ({
+      description: morningLineDescription(w), price: w.amount, ...(w.sku ? { catalogNum: w.sku } : {}),
+    })),
     ...(fields.payment ? { payment: [{ ...fields.payment, price: totalWithVat }] } : {}),
   });
   if (!doc?.id) throw new MorningError('Morning לא החזיר מזהה מסמך');
@@ -860,7 +867,7 @@ async function issueDocument(input: {
  * Fills a gap, never overwrites: an address typed into the dialog is what makes the client's
  * email auto-fill next time round.
  */
-function rememberClientEmail(clientId: string, existing: string | null, email: string) {
+export function rememberClientEmail(clientId: string, existing: string | null, email: string) {
   if (email && !existing) db.prepare('UPDATE clients SET email = ? WHERE id = ?').run(email, clientId);
 }
 

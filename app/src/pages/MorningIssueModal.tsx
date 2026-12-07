@@ -4,6 +4,8 @@ import { Button, Input, Modal, Textarea, fieldClass } from '../ui';
 
 interface DraftLine {
   id: string;
+  /** מק"ט — a show's line carries one; a work's line has none. */
+  sku?: string;
   date: string;
   description: string;
   amount: number;
@@ -47,7 +49,16 @@ interface Draft {
   vatAmount: number;
   total: number;
   vatPercent: number;
+  /** Set when the document is a show's: the client is picked here, not fixed by the works. */
+  showId?: string;
+  clients?: ClientOption[];
+  existingInvoice?: { id: string; number: string; status: string } | null;
 }
+
+interface ClientOption { id: string; name: string; email: string; taxId: string; phone: string; termsDays: number }
+
+/** The select's value for "a client that is not in the list yet". */
+const NEW_CLIENT = '__new__';
 
 interface Form {
   doc_type: number;
@@ -61,7 +72,26 @@ interface Form {
   payment_type: number;
   payment_date: string;
   /** The document's lines as they will be issued — text and pre-VAT price, editable per line. */
-  lines: Array<{ id: string; date: string; description: string; amount: string }>;
+  lines: Array<{ id: string; sku: string; date: string; description: string; amount: string }>;
+  /** A show's document only: who it is to — an existing client, or NEW_CLIENT with a name. */
+  client_id: string;
+  client_name: string;
+  client_tax_id: string;
+  /** A show's document only: keep its title, מק"ט and line text for the next show. */
+  save_template: boolean;
+}
+
+const formLines = (draft: Draft) =>
+  draft.lines.map((l) => ({ id: l.id, sku: l.sku || '', date: l.date, description: l.description, amount: String(l.amount) }));
+
+/** Who the document is to, as the form now has it — the works' client, or the one picked. */
+function formClient(draft: Draft, form: Form) {
+  if (!draft.showId) return draft.client;
+  if (form.client_id === NEW_CLIENT) {
+    return { id: '', name: form.client_name.trim(), email: form.client_email, taxId: form.client_tax_id.trim(), phone: '' };
+  }
+  const c = draft.clients?.find((x) => x.id === form.client_id);
+  return c ? { id: c.id, name: c.name, email: c.email, taxId: c.taxId, phone: c.phone } : { id: '', name: '', email: '', taxId: '', phone: '' };
 }
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -149,9 +179,11 @@ const morningLine = (line: { description: string; date: string }) => {
  * second case there is nothing to fall back to if the issue is abandoned, and nothing left
  * behind either: the invoice is created from the document Morning returns.
  */
-export function MorningIssueModal({ invoiceId, pending, open, onClose, onIssued }: {
+export function MorningIssueModal({ invoiceId, pending, showId, open, onClose, onIssued }: {
   invoiceId?: string | null;
   pending?: { clientId: string; workIds: string[] } | null;
+  /** A band show, billed for the figure on its page — see server/showInvoice.ts. */
+  showId?: string | null;
   open: boolean;
   onClose: () => void;
   onIssued: (invoice: any, result: any) => void;
@@ -168,14 +200,16 @@ export function MorningIssueModal({ invoiceId, pending, open, onClose, onIssued 
   const pendingKey = pending ? `${pending.clientId}:${[...pending.workIds].sort().join(',')}` : '';
 
   useEffect(() => {
-    if (!open || (!invoiceId && !pending)) return;
+    if (!open || (!invoiceId && !pending && !showId)) return;
     setDraft(null);
     setForm(null);
     setStep('form');
     setDueTouched(false);
     setPaymentTouched(false);
     setError('');
-    const load = pending
+    const load = showId
+      ? get(`/band/events/${showId}/invoice-draft`)
+      : pending
       ? post('/invoices/morning-draft', { client_id: pending.clientId, work_ids: pending.workIds })
       : get(`/invoices/${invoiceId}/morning-draft`);
     load
@@ -192,11 +226,16 @@ export function MorningIssueModal({ invoiceId, pending, open, onClose, onIssued 
           send_email: false,
           payment_type: dr.paymentType,
           payment_date: dr.paymentDate,
-          lines: dr.lines.map((l) => ({ id: l.id, date: l.date, description: l.description, amount: String(l.amount) })),
+          lines: formLines(dr),
+          // A show with no guessed client opens on the picker rather than on an empty new one.
+          client_id: dr.client.id || '',
+          client_name: '',
+          client_tax_id: '',
+          save_template: true,
         });
       })
       .catch((e) => setError(e.message));
-  }, [open, invoiceId, pendingKey]);
+  }, [open, invoiceId, pendingKey, showId]);
 
   if (!open) return null;
 
@@ -220,13 +259,23 @@ export function MorningIssueModal({ invoiceId, pending, open, onClose, onIssued 
     );
 
   const issue = async () => {
-    if (!form || (!invoiceId && !pending)) return;
+    if (!form || (!invoiceId && !pending && !showId)) return;
     setSending(true);
     setError('');
-    const { lines: _lines, ...fields } = form;
+    const { lines: _lines, client_id, client_name, client_tax_id, save_template, ...fields } = form;
     const body = { ...fields, lines: lineEdits(draft!, form) };
     try {
-      const d = pending
+      const d = showId
+        ? await post(`/band/events/${showId}/issue-invoice`, {
+            ...fields,
+            client_id: client_id === NEW_CLIENT ? undefined : client_id,
+            client_name: client_id === NEW_CLIENT ? client_name.trim() : undefined,
+            client_tax_id: client_id === NEW_CLIENT ? client_tax_id.trim() : undefined,
+            save_template,
+            // There are no works behind a show's line, so it is sent whole rather than as edits.
+            lines: form.lines.map((l) => ({ sku: l.sku.trim(), description: l.description.trim(), amount: Number(l.amount) || 0 })),
+          })
+        : pending
         ? await post('/invoices/issue-to-morning', {
             ...body,
             client_id: pending.clientId,
@@ -284,14 +333,25 @@ export function MorningIssueModal({ invoiceId, pending, open, onClose, onIssued 
           draft={draft}
           form={form}
           setField={setField}
+          onClientChange={(id) => setForm((f) => {
+            if (!f) return f;
+            const c = draft.clients?.find((x) => x.id === id);
+            return {
+              ...f,
+              client_id: id,
+              client_email: c ? c.email : id === NEW_CLIENT ? '' : f.client_email,
+              due_date: dueTouched || !c ? f.due_date : computeDueDate(f.date, c.termsDays),
+            };
+          })}
           setDate={setDate}
           onDueChange={(v) => { setDueTouched(true); setField('due_date', v); }}
           onPaymentDateChange={(v) => { setPaymentTouched(true); setField('payment_date', v); }}
           onResetDue={() => { setDueTouched(false); setField('due_date', computeDueDate(form.date, draft.paymentTermsDays)); }}
           setLine={(id, key, value) =>
             setForm((f) => (f ? { ...f, lines: f.lines.map((l) => (l.id === id ? { ...l, [key]: value } : l)) } : f))}
-          onResetLines={() => setField('lines', draft.lines.map((l) => ({ id: l.id, date: l.date, description: l.description, amount: String(l.amount) })))}
+          onResetLines={() => setField('lines', formLines(draft))}
           onContinue={() => {
+            if (draft.showId && !formClient(draft, form).name) return setError('יש לבחור למי המסמך');
             const bad = form.lines.find((l) => !l.description.trim() || !(Number(l.amount) >= 0) || l.amount.trim() === '');
             if (bad) return setError('לכל שורה צריך תיאור וסכום תקין');
             if (!(editedLines(draft, form).subtotal > 0)) return setError('סכום המסמך חייב להיות גדול מאפס');
@@ -309,7 +369,7 @@ export function MorningIssueModal({ invoiceId, pending, open, onClose, onIssued 
           )}
           <p className="text-xs text-muted">
             הנפקה יוצרת מסמך אמיתי ב-Morning עם מספר רץ. אי אפשר למחוק מסמך שהונפק — רק להוציא לו זיכוי.
-            {pending && ' החשבונית תיווצר כאן רק אחרי שהמסמך הונפק, עם המספר ש-Morning ייתן לו.'}
+            {(pending || showId) && ' החשבונית תיווצר כאן רק אחרי שהמסמך הונפק, עם המספר ש-Morning ייתן לו.'}
           </p>
           <div className="flex gap-2">
             <Button variant="ghost" onClick={() => setStep('form')} disabled={sending}>חזרה לעריכה</Button>
@@ -333,20 +393,23 @@ export function MorningIssueModal({ invoiceId, pending, open, onClose, onIssued 
 }
 
 /** The document's fields, in the order they sit on the document itself. */
-function IssueForm({ draft, form, setField, setDate, onDueChange, onPaymentDateChange, onResetDue, setLine, onResetLines, onContinue }: {
+function IssueForm({ draft, form, setField, onClientChange, setDate, onDueChange, onPaymentDateChange, onResetDue, setLine, onResetLines, onContinue }: {
   draft: Draft;
   form: Form;
   setField: <K extends keyof Form>(key: K, value: Form[K]) => void;
+  onClientChange: (id: string) => void;
   setDate: (date: string) => void;
   onDueChange: (value: string) => void;
   onPaymentDateChange: (value: string) => void;
   onResetDue: () => void;
-  setLine: (id: string, key: 'description' | 'amount', value: string) => void;
+  setLine: (id: string, key: 'sku' | 'description' | 'amount', value: string) => void;
   onResetLines: () => void;
   onContinue: () => void;
 }) {
   const edited = editedLines(draft, form);
-  const changed = lineEdits(draft, form).length > 0;
+  const isShow = !!draft.showId;
+  const changed = lineEdits(draft, form).length > 0 || form.lines.some((l, i) => l.sku !== (draft.lines[i]?.sku || ''));
+  const client = formClient(draft, form);
   return (
     <form
       className="space-y-4"
@@ -363,7 +426,39 @@ function IssueForm({ draft, form, setField, setDate, onDueChange, onPaymentDateC
         </select>
       </label>
 
+      {draft.existingInvoice && draft.existingInvoice.status !== 'cancelled' && (
+        <div className="text-sm text-warn-ink bg-soft border border-line rounded-xl px-3 py-2">
+          להופעה הזו כבר הונפק מסמך מספר <span className="num">{draft.existingInvoice.number}</span>. הנפקה נוספת תיצור מסמך חדש.
+        </div>
+      )}
+
       <div className="bg-soft border border-line rounded-xl p-3 space-y-3">
+        {isShow ? (
+          <div className="space-y-3">
+            <label className="block">
+              <span className="block text-[13px] text-muted mb-1.5">לקוח (הספק שמשלם על ההופעה) *</span>
+              <select
+                value={form.client_id}
+                onChange={(e) => onClientChange(e.target.value)}
+                className={fieldClass}
+              >
+                <option value="">בחירת לקוח…</option>
+                {(draft.clients ?? []).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                <option value={NEW_CLIENT}>+ לקוח חדש</option>
+              </select>
+            </label>
+            {form.client_id === NEW_CLIENT ? (
+              <div className="grid gap-3 md:grid-cols-2">
+                <Input label="שם הלקוח *" value={form.client_name} onChange={(e) => setField('client_name', e.target.value)} placeholder='לדוגמה: זאפה ניוקו בע"מ' />
+                <Input label="ח.פ / ע.מ" dir="ltr" value={form.client_tax_id} onChange={(e) => setField('client_tax_id', e.target.value)} />
+              </div>
+            ) : client.name ? (
+              <div className="text-xs text-faint">
+                {client.taxId ? <span dir="ltr">ח.פ / ע.מ {client.taxId}</span> : 'ללא ח.פ / ע.מ בכרטיס הלקוח'}
+              </div>
+            ) : null}
+          </div>
+        ) : (
         <div>
           <div className="text-[13px] text-muted mb-1">לקוח</div>
           <div className="font-medium">{draft.client.name}</div>
@@ -371,12 +466,13 @@ function IssueForm({ draft, form, setField, setDate, onDueChange, onPaymentDateC
             {draft.client.taxId ? <span dir="ltr">ח.פ / ע.מ {draft.client.taxId}</span> : 'ללא ח.פ / ע.מ בכרטיס הלקוח'}
           </div>
         </div>
+        )}
         <Input
           label="מייל הלקוח" type="email" dir="ltr" placeholder="client@example.com"
           value={form.client_email}
           onChange={(e) => setField('client_email', e.target.value)}
         />
-        {!draft.client.email && form.client_email && (
+        {!client.email && form.client_email && (
           <p className="text-xs text-faint">המייל יישמר גם בכרטיס הלקוח למסמכים הבאים.</p>
         )}
       </div>
@@ -440,6 +536,17 @@ function IssueForm({ draft, form, setField, setDate, onDueChange, onPaymentDateC
         <div className="border border-line rounded-xl divide-y divide-line max-h-72 overflow-y-auto">
           {form.lines.map((l) => (
             <div key={l.id} className="flex items-center gap-2 px-3 py-2 text-sm">
+              {isShow && (
+                <div className="w-28 shrink-0">
+                  <input
+                    aria-label='מק"ט'
+                    placeholder='מק"ט'
+                    value={l.sku}
+                    onChange={(e) => setLine(l.id, 'sku', e.target.value)}
+                    className={fieldClass}
+                  />
+                </div>
+              )}
               <div className="flex-1 min-w-0">
                 <input
                   aria-label="תיאור השורה"
@@ -464,16 +571,16 @@ function IssueForm({ draft, form, setField, setDate, onDueChange, onPaymentDateC
           ))}
         </div>
         <div className="flex justify-between text-xs text-muted mt-1.5">
-          <span>הסכומים לפני מע"מ. השינויים יישמרו גם בעבודות שבאפליקציה.</span>
+          <span>{isShow ? 'הסכום לפני מע"מ, מחושב מההכנסה של ההופעה.' : 'הסכומים לפני מע"מ. השינויים יישמרו גם בעבודות שבאפליקציה.'}</span>
           <span dir="ltr">סה"כ כולל מע"מ: {nisExact(edited.total)}</span>
         </div>
-        <p className="text-xs text-faint mt-1">
+        {!isShow && <p className="text-xs text-faint mt-1">
           שורה ב-Morning היא תיאור ומחיר בלבד, ולכן התאריך נכתב בתוך התיאור.
           {' '}
           {draft.invoiceId
             ? 'להוספה או הסרה של שורות יש לבטל את החשבונית ולבחור את העבודות מחדש.'
             : 'להוספה או הסרה של שורות אפשר לסגור ולבחור את העבודות מחדש.'}
-        </p>
+        </p>}
       </div>
 
       <Textarea
@@ -495,6 +602,20 @@ function IssueForm({ draft, form, setField, setDate, onDueChange, onPaymentDateC
           {!form.client_email && <span className="text-faint"> (דורש מייל לקוח)</span>}
         </span>
       </label>
+
+      {isShow && (
+        <label className="flex items-center gap-2 text-sm text-ink-2">
+          <input
+            type="checkbox" className="w-4 h-4 accent-accent"
+            checked={form.save_template}
+            onChange={(e) => setField('save_template', e.target.checked)}
+          />
+          <span>
+            שמירת שם המסמך, המק"ט והתיאור כתבנית להופעות הבאות
+            <span className="text-faint"> (שם המקום והתאריך יוחלפו אוטומטית)</span>
+          </span>
+        </label>
+      )}
 
       <Button type="submit" className="w-full">תצוגה מקדימה ←</Button>
     </form>
@@ -539,6 +660,8 @@ function Letterhead({ business }: { business: Business }) {
 /** What the issued document will look like. Rendered light, like the document itself. */
 function DocumentPreview({ draft, form, docTypeLabel }: { draft: Draft; form: Form; docTypeLabel: string }) {
   const { lines, subtotal, vatAmount, total } = editedLines(draft, form);
+  const client = formClient(draft, form);
+  const skus = form.lines.some((l) => l.sku.trim());
   return (
     <div className="bg-white text-slate-900 rounded-xl p-5 md:p-7 shadow-lg" dir="rtl">
       <Letterhead business={draft.business} />
@@ -556,10 +679,10 @@ function DocumentPreview({ draft, form, docTypeLabel }: { draft: Draft; form: Fo
 
       <div className="mt-5 pt-4 border-t border-slate-200">
         <div className="text-xs text-slate-500">לכבוד</div>
-        <div className="font-semibold">{draft.client.name}</div>
-        {draft.client.taxId && <div className="text-sm text-slate-600" dir="ltr">ח.פ / ע.מ {draft.client.taxId}</div>}
+        <div className="font-semibold">{client.name}</div>
+        {client.taxId && <div className="text-sm text-slate-600" dir="ltr">ח.פ / ע.מ {client.taxId}</div>}
         {form.client_email && <div className="text-sm text-slate-600" dir="ltr">{form.client_email}</div>}
-        {draft.client.phone && <div className="text-sm text-slate-600" dir="ltr">{draft.client.phone}</div>}
+        {client.phone && <div className="text-sm text-slate-600" dir="ltr">{client.phone}</div>}
       </div>
 
       {form.description && (
@@ -573,6 +696,7 @@ function DocumentPreview({ draft, form, docTypeLabel }: { draft: Draft; form: Fo
         <table className="w-full text-sm min-w-[420px]">
           <thead>
             <tr className="bg-slate-100 text-slate-600 text-right">
+              {skus && <th className="px-3 py-2 font-medium whitespace-nowrap">מק"ט</th>}
               <th className="px-3 py-2 font-medium">תיאור</th>
               <th className="px-3 py-2 font-medium">כמות</th>
               <th className="px-3 py-2 font-medium whitespace-nowrap">מחיר</th>
@@ -580,8 +704,9 @@ function DocumentPreview({ draft, form, docTypeLabel }: { draft: Draft; form: Fo
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200">
-            {lines.map((l) => (
+            {lines.map((l, i) => (
               <tr key={l.id}>
+                {skus && <td className="px-3 py-2">{form.lines[i]?.sku}</td>}
                 <td className="px-3 py-2">{morningLine(l)}</td>
                 <td className="px-3 py-2">1</td>
                 <td className="px-3 py-2 whitespace-nowrap" dir="ltr">{nisExact(l.amount)}</td>
