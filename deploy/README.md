@@ -383,6 +383,25 @@ through the tunnel is the only way in. The key lands in `~/.claude.json` in the 
 in the same settings page if the account is ever compromised, and give the VM its own key so
 revoking it costs nothing elsewhere.
 
+### Or connect claude.ai with just the address (OAuth)
+
+claude.ai's **Add custom connector** window (and so the Claude apps) takes a name and a URL and
+nothing else. For that, `/mcp` also speaks OAuth (`app/server/mcpOAuth.ts`):
+
+1. Claude → **Customize → Connectors → Add custom connector**: any name, URL `https://your-domain.com/mcp`.
+2. Claude opens the app's own approval page. Sign in with the **owner** account and press «אישור».
+3. Claude gets a one-hour token it renews by itself for 30 days of use; the tools stay read-only.
+
+Nothing to configure for the default setup. Optional `.env` settings:
+
+- `MCP_PUBLIC_URL` — the address Claude was given, if the request's own host is not it.
+- `MCP_OAUTH_REDIRECT_HOSTS` — extra hosts a code may be sent back to (comma-separated). claude.ai,
+  claude.com and localhost are always allowed; nothing else is unless listed.
+- `MCP_OAUTH=off` — switches the OAuth flow off; `/mcp` then takes API keys only.
+
+To see or cut off a connection: `GET /api/mcp-oauth/clients` and `DELETE /api/mcp-oauth/clients/:id`
+(owner only). Changing the owner's role away from owner also stops every token at once.
+
 If Cloudflare Access is in front (§7), `/mcp` needs the bypass policy described there. Without it
 Access answers with a 302 to its login page and the server shows as `failed` with an HTML parse
 error rather than a clean 401.
@@ -460,6 +479,10 @@ One catch: **exclude `/api/v1` and `/mcp`**, or the `X-API-Key` calls behind the
 the Morning integration and the MCP server that Claude Desktop connects to — will
 be intercepted by Access and fail. Add a Bypass policy for those paths, or a
 service-token policy if you want them authenticated at the edge too.
+
+For claude.ai's OAuth sign-in the bypass also needs `/.well-known/oauth-protected-resource*`,
+`/.well-known/oauth-authorization-server*` and `/oauth/*`. The approval page at
+`/oauth/authorize` asks for the owner's password itself, so leaving it outside Access is safe.
 
 **Clients' quote links need the same.** A client opening a quote from WhatsApp or an email has
 no Access login, so add a Bypass policy for `/q/*`, `/api/public/*` and `/assets/*` (the page's
