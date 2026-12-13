@@ -79,11 +79,12 @@ app.use(['/q', '/board', '/crew'], (_req, res, next) => {
   next();
 });
 
-// Read-only MCP endpoint, for AI agents (Claude Desktop and anything else that speaks MCP).
+// MCP endpoint, for AI agents (Claude Desktop and anything else that speaks MCP).
 // Authenticated either with the same X-API-Key mechanism as /api/v1 — a key created in
 // Settings → מפתחות API — or with an OAuth token, which is how claude.ai's custom connectors sign
 // in when all they are given is this address (server/mcpOAuth.ts: discovery, registration, the
-// owner's approval page and the token endpoint). Either way the tools stay read-only.
+// owner's approval page and the token endpoint). An API key reads only; an OAuth
+// token can also use the narrow edit tools when the owner approved it for editing (mcp:write).
 // Mounted here rather than inside the API routers because it speaks JSON-RPC, not REST.
 app.use(mcpOAuthRouter);
 app.all('/mcp', requireMcpAuth, mcpHttpHandler);

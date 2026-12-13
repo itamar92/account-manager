@@ -121,8 +121,36 @@ test('the crew tool swaps one role and checks its arguments', () => {
   assert.match(result('band_set_crew', { event_id: id, role: 'no_such_role', supplier_id: soundA }).refused, /unknown role/);
   assert.match(result('band_set_crew', { event_id: id, role: 'soundman' }).refused, /exactly one/);
   assert.match(result('band_set_crew', { event_id: id, role: 'soundman', supplier_id: soundA, clear: true }).refused, /exactly one/);
-  assert.match(result('band_set_crew', { event_id: id, role: 'soundman', supplier_id: 'ghost' }).refused, /supplier not found/);
+  assert.match(result('band_set_crew', { event_id: id, role: 'soundman', supplier_id: 'ghost' }).refused, /no supplier with id ghost/);
 
   result('band_set_crew', { event_id: id, role: 'soundman', clear: true });
   assert.equal(db.prepare("SELECT 1 FROM band_event_assignments WHERE event_id = ? AND role = 'soundman'").get(id), undefined);
+});
+
+test('the crew tool refuses a supplier of another role', () => {
+  const light = uuid();
+  db.prepare("INSERT INTO band_suppliers (id, name, role, default_amount) VALUES (?, 'תאורן', 'lightman', 800)").run(light);
+  const show = addShow();
+  const r = result('band_set_crew', { event_id: show, role: 'soundman', supplier_id: light });
+  assert.match(r.refused, /lightman supplier, not soundman/);
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM band_event_assignments WHERE event_id = ?').get(show) as any).n, 0);
+});
+
+test('a cost line already marked paid is left to the app, for its cost and its crew', () => {
+  const show = addShow();
+  assert.ok(!result('band_set_crew', { event_id: show, role: 'soundman', supplier_id: soundA }).refused);
+  assert.ok(!result('band_update_show_cost', { event_id: show, field: 'soundman', amount: 700 }).refused);
+  db.prepare('UPDATE band_event_expenses SET soundman_paid = 1 WHERE event_id = ?').run(show);
+  assert.match(result('band_update_show_cost', { event_id: show, field: 'soundman', amount: 900 }).refused, /already marked paid/);
+  assert.match(result('band_set_crew', { event_id: show, role: 'soundman', supplier_id: soundB }).refused, /already marked paid/);
+  assert.equal((db.prepare('SELECT soundman FROM band_event_expenses WHERE event_id = ?').get(show) as any).soundman, 700);
+});
+
+test('clearing one side of the fee clears the other', () => {
+  const show = addShow();
+  result('band_update_show_report', { event_id: show, amount_pre_vat: 5000 });
+  assert.ok(Number(getEvent(show).amount_with_vat) > 5000);
+  const r = result('band_update_show_report', { event_id: show, amount_pre_vat: 0 });
+  assert.equal(r.after.amount_pre_vat, 0);
+  assert.equal(r.after.amount_with_vat, 0);
 });

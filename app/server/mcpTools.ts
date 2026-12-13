@@ -25,7 +25,7 @@ import { incomeTaxReport, monthlyPnl, pnlTotals, vatReport } from './reports.js'
 import { annualOutlook, annualReport } from './annualReport.js';
 import { depreciationSchedule } from './fixedAssets.js';
 import { getBusinessDetails } from './business.js';
-import { ensureExpenseRow, eventLabel, EXPENSE_FIELDS, FUND_TRANSFERRED, getEvent } from './band.js';
+import { ensureExpenseRow, eventLabel, expenseRowForEvent, EXPENSE_FIELDS, FUND_TRANSFERRED, getEvent } from './band.js';
 import { lastReport } from './campaignAdvisor.js';
 import { boardItems, updateBoardItem } from './showBoard.js';
 import { allCategories } from './expenseCategories.js';
@@ -405,7 +405,7 @@ export const MCP_TOOLS: McpTool[] = [
     description:
       'Fills in one show\'s income figures for the reports: the fee without VAT and/or with VAT, and the ' +
       'payment status. Send only what changes. When only one of the two amounts is sent, the other is ' +
-      'worked out from it with the app\'s VAT rate. payment_status can be waiting_report, invoice_sent or ' +
+      'worked out from it with the app\'s VAT rate; sending 0 for one clears both. payment_status can be waiting_report, invoice_sent or ' +
       'received; marking the money as transferred to the band fund moves the fund balance and is done in ' +
       'the app, as is any status change on a show already at that stage. Show ids come from band_shows.',
     inputSchema: {
@@ -425,6 +425,10 @@ export const MCP_TOOLS: McpTool[] = [
       const patch: Record<string, unknown> = {};
       if (args.amount_pre_vat !== undefined) patch.amount_pre_vat = amountArg(args.amount_pre_vat, 'amount_pre_vat');
       if (args.amount_with_vat !== undefined) patch.amount_with_vat = amountArg(args.amount_with_vat, 'amount_with_vat');
+      // The app derives the other side only from a non-zero amount, so clearing one would leave
+      // the other standing: a fee of 0 without VAT is 0 with VAT too.
+      if (patch.amount_pre_vat === 0 && patch.amount_with_vat === undefined) patch.amount_with_vat = 0;
+      if (patch.amount_with_vat === 0 && patch.amount_pre_vat === undefined) patch.amount_pre_vat = 0;
       if (args.payment_status !== undefined) {
         if (!REPORT_STATUSES.includes(args.payment_status)) {
           refuse(`payment_status must be one of ${REPORT_STATUSES.join(', ')}; the fund transfer is marked in the app`);
@@ -448,7 +452,8 @@ export const MCP_TOOLS: McpTool[] = [
       'categories the band keeps), in shekels. The show\'s total expenses and profit are recalculated. ' +
       'field is a category key; call with an unknown key to get the list. Setting the campaign line by ' +
       'hand keeps the Meta sync from overwriting it, as it does in the app. This does not mark anything ' +
-      'as paid.',
+      'as paid, and a line already marked paid is not changed here: its supplier payment follows it, ' +
+      'so that is done in the app.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -468,6 +473,9 @@ export const MCP_TOOLS: McpTool[] = [
       }
       const amount = amountArg(args.amount, 'amount');
       const row = ensureExpenseRow(event);
+      if (row?.[`${field}_paid`]) {
+        refuse(`the ${field} line is already marked paid and has a supplier payment recorded; change it in the app`);
+      }
       const previous = Math.round((Number(row?.[field]) || 0) * 100) / 100;
       const saved = updateEventExpense(row.id, { [field]: amount });
       return { event_id: eventId, field, previous, amount, show: saved.event ? showFigures(saved.event) : null };
@@ -481,7 +489,8 @@ export const MCP_TOOLS: McpTool[] = [
       'Give supplier_id to put that supplier in the role, not_needed true to mark the role as not ' +
       'needed for this show, or clear true to empty it. Roles and suppliers come from band_assignments. ' +
       'Like the app, switching the supplier may update that role\'s cost line to the new supplier\'s ' +
-      'usual amount; the result shows the show\'s figures after the change.',
+      'usual amount; the result shows the show\'s figures after the change. The supplier must be one ' +
+      'of that role, and a role whose cost line is already marked paid is changed in the app.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -496,12 +505,23 @@ export const MCP_TOOLS: McpTool[] = [
     },
     handler: (args) => {
       const eventId = requiredId(args, 'event_id');
-      showOrRefuse(eventId);
+      const event = showOrRefuse(eventId);
       const role = requiredId(args, 'role');
       if (!isAssignmentRole(role)) refuse(`unknown role ${role}; roles are listed by band_assignments`);
       const supplierId = typeof args.supplier_id === 'string' && args.supplier_id.trim() ? args.supplier_id.trim() : null;
       const choices = [supplierId !== null, args.not_needed === true, args.clear === true].filter(Boolean).length;
       if (choices !== 1) refuse('send exactly one of supplier_id, not_needed: true, clear: true');
+      if (supplierId !== null) {
+        const supplier = db.prepare('SELECT id, name, role FROM band_suppliers WHERE id = ?').get(supplierId) as
+          { id: string; name: string; role: string } | undefined;
+        if (!supplier) refuse(`no supplier with id ${supplierId} (ids come from band_assignments)`);
+        // The app's picker lists only suppliers of the role; an id from an agent gets the same check.
+        if (supplier.role !== role) refuse(`supplier ${supplier.name} is a ${supplier.role} supplier, not ${role}`);
+      }
+      const expense = expenseRowForEvent(event.id);
+      if (expense?.[`${role}_paid`]) {
+        refuse(`the ${role} line on this show is already marked paid to its supplier; change the crew in the app`);
+      }
       const before = assignmentsForEvent(eventId);
       const assignment = setAssignment(eventId, role as any, supplierId, args.not_needed === true);
       return {

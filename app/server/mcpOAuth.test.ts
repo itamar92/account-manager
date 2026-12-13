@@ -100,6 +100,41 @@ test('editing is granted only when the owner chose it, and survives a refresh', 
   assert.deepEqual(o.verifyAccessToken(second.access_token)!.scopes, ['mcp:read', 'mcp:write']);
 });
 
+test('the token endpoint needs client_id, and redirect_uri for a code', () => {
+  const id = newClient();
+  expectOAuth(() => o.exchangeCode({ code: codeFor(id), redirect_uri: CALLBACK, code_verifier: VERIFIER }), 'invalid_request');
+  expectOAuth(() => o.exchangeCode({ code: codeFor(id), client_id: id, code_verifier: VERIFIER }), 'invalid_request');
+  const tokens = o.exchangeCode({ code: codeFor(id), client_id: id, redirect_uri: CALLBACK, code_verifier: VERIFIER });
+  expectOAuth(() => o.refreshTokens({ refresh_token: tokens.refresh_token }), 'invalid_request');
+  expectOAuth(() => o.refreshTokens({ refresh_token: tokens.refresh_token, client_id: newClient() }), 'invalid_grant');
+});
+
+test('a token is bound to this server\'s /mcp', () => {
+  const here = 'https://books.example';
+  assert.equal(o.resourceMatches('https://books.example/mcp', here), true);
+  assert.equal(o.resourceMatches('https://BOOKS.example/mcp/', here), true);
+  assert.equal(o.resourceMatches('https://books.example', here), true);
+  assert.equal(o.resourceMatches('https://other.example/mcp', here), false);
+  const id = newClient();
+  const ask = (resource: string) => o.validateAuthRequest({
+    client_id: id, redirect_uri: CALLBACK, response_type: 'code',
+    code_challenge: o.pkceChallenge(VERIFIER), code_challenge_method: 'S256', resource,
+  }, here);
+  expectOAuth(() => ask('https://other.example/mcp'), 'invalid_target');
+  // A token issued for one address is not accepted at another.
+  const code = o.issueCode(ask('https://books.example/mcp'), OWNER);
+  const tokens = o.exchangeCode({ code, client_id: id, redirect_uri: CALLBACK, code_verifier: VERIFIER });
+  assert.ok(o.verifyAccessToken(tokens.access_token, here));
+  assert.equal(o.verifyAccessToken(tokens.access_token, 'https://other.example'), null);
+});
+
+test('clients that never got a token are pruned after a day', () => {
+  const stale = newClient();
+  db.prepare("UPDATE oauth_clients SET created_at = datetime('now', '-2 days') WHERE id = ?").run(stale);
+  newClient();
+  assert.equal(db.prepare('SELECT id FROM oauth_clients WHERE id = ?').get(stale), undefined);
+});
+
 test('only the owner gets a working token', () => {
   const id = newClient();
   expectOAuth(() => o.exchangeCode({ code: codeFor(id, MEMBER), client_id: id, redirect_uri: CALLBACK, code_verifier: VERIFIER }), 'invalid_grant');
@@ -155,4 +190,15 @@ test('the authorize page asks a signed-out visitor to sign in, and never redirec
 
   const bad = await fetch(`${base}/oauth/authorize?client_id=nope&redirect_uri=${encodeURIComponent('https://evil.example/cb')}`, { redirect: 'manual' });
   assert.equal(bad.status, 400);
+});
+
+test('/oauth/register is rate-limited per IP', async () => {
+  let last = 0;
+  for (let i = 0; i < 40 && last !== 429; i++) {
+    last = (await fetch(`${base}/oauth/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ client_name: 'Claude', redirect_uris: [CALLBACK] }),
+    })).status;
+  }
+  assert.equal(last, 429);
 });

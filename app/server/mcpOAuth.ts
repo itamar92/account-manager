@@ -11,10 +11,17 @@
  *   4. POST /oauth/register   (Dynamic Client Registration, RFC 7591) → a client_id
  *   5. GET  /oauth/authorize  → the owner signs in (the app's own password) and presses «אישור»
  *   6. POST /oauth/token      → an access token (1 hour) and a refresh token (30 days), PKCE S256
- *   7. POST /mcp with `Authorization: Bearer …` → the same read-only tools as before
+ *   7. POST /mcp with `Authorization: Bearer …` → the tools in `mcpTools.ts`
  *
- * What an OAuth token can do is exactly what an API key can do on `/mcp`: call the read-only tools
- * in `mcpTools.ts`. It opens nothing else — `/api` and `/api/v1` never look at it.
+ * A token always carries `mcp:read`: the read-only tools, the same as an API key. It carries
+ * `mcp:write` too only when the owner pressed «קריאה ועריכה» on the consent page; that unlocks the
+ * few narrow edit tools (marked `write: true` in mcpTools.ts), which an API key never reaches.
+ * A token opens nothing else — `/api` and `/api/v1` never look at it.
+ *
+ * A token is bound to this server's `/mcp` (the `resource` it was asked for, RFC 8707): a
+ * request for another resource is refused, and a token issued for one is not accepted here.
+ * `/oauth/register` and `/oauth/authorize` are open to anyone, so both are rate-limited per IP,
+ * open requests are capped in number, and a registered client that never got a token is pruned.
  *
  * Only the **owner** can approve, and a token stops working the moment its user is no longer an
  * owner. Redirects are limited to Claude's own hosts (MCP_OAUTH_REDIRECT_HOSTS widens the list),
@@ -27,7 +34,7 @@
 import express, { Router, type Request, type Response, type NextFunction } from 'express';
 import { createHash, randomBytes } from 'crypto';
 import { db, sha256, uuid } from './db.js';
-import { clearLoginAttempts, createSession, login, loginRateLimit, requireApiKey, requireOwner } from './auth.js';
+import { clearLoginAttempts, clientIp, createSession, login, loginRateLimit, requireApiKey, requireOwner } from './auth.js';
 
 // ---------- schema ----------
 db.exec(`
@@ -66,6 +73,13 @@ const ACCESS_TTL_S = 3600;
 const REFRESH_TTL_S = 30 * 24 * 3600;
 const CODE_TTL_S = 600;
 const PENDING_TTL_MS = 10 * 60 * 1000;
+/** Open authorization requests kept in memory at most; past this the oldest are dropped. */
+const MAX_PENDING = 200;
+/** A registered client that never received a token is deleted after this long. */
+const UNUSED_CLIENT_TTL_S = 24 * 3600;
+/** Requests per IP per window to /oauth/register and GET /oauth/authorize. */
+const OPEN_ENDPOINT_MAX = 30;
+const OPEN_ENDPOINT_WINDOW_MS = 10 * 60 * 1000;
 export const MCP_SCOPE = 'mcp:read';
 /**
  * The few edits the MCP server allows (see the write tools in mcpTools.ts). Granted only when the
@@ -141,6 +155,22 @@ export function redirectAllowed(uri: string): boolean {
   return allowedRedirectHosts().some((allowed) => host === allowed || host.endsWith(`.${allowed}`));
 }
 
+/**
+ * Whether `resource` (RFC 8707) names this server's MCP endpoint. Claude sends the address it was
+ * given, `<base>/mcp`; the bare base is accepted as well. Trailing slashes and letter case in the
+ * scheme and host do not matter.
+ */
+export function resourceMatches(resource: string, base: string): boolean {
+  const norm = (u: string) => {
+    try {
+      const url = new URL(u);
+      return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, '')}`.toLowerCase();
+    } catch { return null; }
+  };
+  const r = norm(resource);
+  return r !== null && (r === norm(`${base}/mcp`) || r === norm(base));
+}
+
 // ---------- clients ----------
 
 interface ClientRow { id: string; name: string; redirect_uris: string }
@@ -159,6 +189,11 @@ export function registerClient(body: any) {
   const name = typeof body?.client_name === 'string' && body.client_name.trim()
     ? body.client_name.trim().slice(0, 100)
     : 'MCP client';
+  // Registration is open to anyone: clients that never got as far as a token go after a day.
+  db.prepare(
+    `DELETE FROM oauth_clients WHERE last_used_at IS NULL AND created_at < datetime('now', ?)
+       AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.client_id = oauth_clients.id)`
+  ).run(`-${UNUSED_CLIENT_TTL_S} seconds`);
   const id = `amc_${uuid().replace(/-/g, '')}`;
   db.prepare('INSERT INTO oauth_clients (id, name, redirect_uris) VALUES (?, ?, ?)').run(id, name, JSON.stringify(uris));
   return {
@@ -196,7 +231,7 @@ export interface AuthRequest {
  * client, unregistered redirect) throw with `redirect: false` and are shown on the page; the rest
  * go back to the client as `?error=…`, as the spec asks.
  */
-export function validateAuthRequest(q: Record<string, unknown>): AuthRequest {
+export function validateAuthRequest(q: Record<string, unknown>, base?: string): AuthRequest {
   const client = getClient(q.client_id);
   if (!client) throw Object.assign(new OAuthError('invalid_client', 'unknown client_id'), { redirect: false });
   const redirectUri = typeof q.redirect_uri === 'string' ? q.redirect_uri : '';
@@ -208,6 +243,11 @@ export function validateAuthRequest(q: Record<string, unknown>): AuthRequest {
     throw new OAuthError('invalid_request', 'PKCE code_challenge is required');
   }
   if (q.code_challenge_method !== 'S256') throw new OAuthError('invalid_request', 'code_challenge_method must be S256');
+  if (q.resource !== undefined) {
+    if (typeof q.resource !== 'string' || (base !== undefined && !resourceMatches(q.resource, base))) {
+      throw new OAuthError('invalid_target', 'resource is not this server\'s /mcp');
+    }
+  }
   return {
     clientId: client.id,
     clientName: client.name,
@@ -266,8 +306,10 @@ export function exchangeCode(p: { code?: unknown; client_id?: unknown; redirect_
   // A code is good once: delete it before anything else, so a replay finds nothing.
   if (row) db.prepare('DELETE FROM oauth_codes WHERE code_hash = ?').run(row.code_hash);
   if (!row || expired(row.expires_at)) throw new OAuthError('invalid_grant', 'code is invalid or expired');
-  if (p.client_id !== undefined && p.client_id !== row.client_id) throw new OAuthError('invalid_grant', 'code was issued to another client');
-  if (p.redirect_uri !== undefined && p.redirect_uri !== row.redirect_uri) throw new OAuthError('invalid_grant', 'redirect_uri does not match');
+  if (typeof p.client_id !== 'string' || !p.client_id) throw new OAuthError('invalid_request', 'client_id is required');
+  if (typeof p.redirect_uri !== 'string' || !p.redirect_uri) throw new OAuthError('invalid_request', 'redirect_uri is required');
+  if (p.client_id !== row.client_id) throw new OAuthError('invalid_grant', 'code was issued to another client');
+  if (p.redirect_uri !== row.redirect_uri) throw new OAuthError('invalid_grant', 'redirect_uri does not match');
   if (pkceChallenge(p.code_verifier) !== row.code_challenge) throw new OAuthError('invalid_grant', 'PKCE verification failed');
   if (!userIsOwner(row.user_id)) throw new OAuthError('invalid_grant', 'user is no longer allowed');
   return issueTokens(row.client_id, row.user_id, row.resource, row.scope);
@@ -275,21 +317,26 @@ export function exchangeCode(p: { code?: unknown; client_id?: unknown; redirect_
 
 export function refreshTokens(p: { refresh_token?: unknown; client_id?: unknown }) {
   if (typeof p.refresh_token !== 'string') throw new OAuthError('invalid_request', 'refresh_token is required');
+  if (typeof p.client_id !== 'string' || !p.client_id) throw new OAuthError('invalid_request', 'client_id is required');
   const row = db.prepare("SELECT * FROM oauth_tokens WHERE token_hash = ? AND kind = 'refresh'")
     .get(sha256(p.refresh_token)) as any;
   // Rotation: the old refresh token is spent whatever happens next.
   if (row) db.prepare('DELETE FROM oauth_tokens WHERE token_hash = ?').run(row.token_hash);
   if (!row || expired(row.expires_at)) throw new OAuthError('invalid_grant', 'refresh token is invalid or expired');
-  if (p.client_id !== undefined && p.client_id !== row.client_id) throw new OAuthError('invalid_grant', 'refresh token was issued to another client');
+  if (p.client_id !== row.client_id) throw new OAuthError('invalid_grant', 'refresh token was issued to another client');
   if (!userIsOwner(row.user_id)) throw new OAuthError('invalid_grant', 'user is no longer allowed');
   return issueTokens(row.client_id, row.user_id, row.resource, row.scope);
 }
 
-/** The user behind a live access token, or null. */
-export function verifyAccessToken(token: string): { userId: string; clientId: string; scopes: string[] } | null {
-  const row = db.prepare("SELECT client_id, user_id, scope, expires_at FROM oauth_tokens WHERE token_hash = ? AND kind = 'access'")
-    .get(sha256(token)) as { client_id: string; user_id: string; scope: string | null; expires_at: string } | undefined;
+/**
+ * The user behind a live access token, or null. With `base`, a token issued for another
+ * resource than this server's /mcp is refused too.
+ */
+export function verifyAccessToken(token: string, base?: string): { userId: string; clientId: string; scopes: string[] } | null {
+  const row = db.prepare("SELECT client_id, user_id, resource, scope, expires_at FROM oauth_tokens WHERE token_hash = ? AND kind = 'access'")
+    .get(sha256(token)) as { client_id: string; user_id: string; resource: string | null; scope: string | null; expires_at: string } | undefined;
   if (!row || expired(row.expires_at) || !userIsOwner(row.user_id)) return null;
+  if (base !== undefined && row.resource && !resourceMatches(row.resource, base)) return null;
   return { userId: row.user_id, clientId: row.client_id, scopes: [...new Set([MCP_SCOPE, ...scopeList(row.scope)])] };
 }
 
@@ -324,7 +371,7 @@ export function requireMcpAuth(req: Request, res: Response, next: NextFunction) 
   const header = req.headers.authorization;
   const bearer = typeof header === 'string' && /^Bearer\s+/i.test(header) ? header.replace(/^Bearer\s+/i, '').trim() : '';
   if (bearer && oauthEnabled()) {
-    const who = verifyAccessToken(bearer);
+    const who = verifyAccessToken(bearer, baseUrl(req));
     if (who) {
       req.apiKeyName = `oauth:${who.clientId}`;
       req.mcpScopes = who.scopes;
@@ -373,6 +420,8 @@ const pending = new Map<string, { request: AuthRequest; created: number }>();
 function rememberPending(request: AuthRequest): string {
   const now = Date.now();
   for (const [k, v] of pending) if (now - v.created > PENDING_TTL_MS) pending.delete(k);
+  // A Map keeps insertion order, so the first keys are the oldest.
+  while (pending.size >= MAX_PENDING) pending.delete(pending.keys().next().value!);
   const id = base64url(randomBytes(24));
   pending.set(id, { request, created: now });
   return id;
@@ -407,6 +456,29 @@ function consentPage(pendingId: string, request: AuthRequest) {
         <button class="secondary" type="submit" name="action" value="deny">ביטול</button>
       </div>
     </form>`);
+}
+
+/**
+ * A per-IP limit for the endpoints anyone can call without signing in, so a script cannot fill
+ * the client table or the pending map. Generous for a person connecting Claude a few times.
+ */
+const openEndpointHits = new Map<string, { count: number; first: number }>();
+export function openEndpointRateLimit(req: Request, res: Response, next: NextFunction) {
+  const now = Date.now();
+  if (openEndpointHits.size > 1000) {
+    for (const [k, v] of openEndpointHits) if (now - v.first > OPEN_ENDPOINT_WINDOW_MS) openEndpointHits.delete(k);
+  }
+  const key = clientIp(req);
+  const entry = openEndpointHits.get(key);
+  if (!entry || now - entry.first > OPEN_ENDPOINT_WINDOW_MS) {
+    openEndpointHits.set(key, { count: 1, first: now });
+    return next();
+  }
+  if (++entry.count > OPEN_ENDPOINT_MAX) {
+    res.setHeader('Retry-After', String(Math.ceil((OPEN_ENDPOINT_WINDOW_MS - (now - entry.first)) / 1000)));
+    return res.status(429).json({ error: 'slow_down', error_description: 'too many requests, try again in a few minutes' });
+  }
+  next();
 }
 
 const errorPage = (message: string) => page('שגיאה', `<h1>לא ניתן להמשיך</h1><p class="err">${escapeHtml(message)}</p>`);
@@ -466,7 +538,7 @@ function sendOAuthError(res: Response, err: unknown) {
   return res.status(500).json({ error: 'server_error' });
 }
 
-mcpOAuthRouter.post('/oauth/register', (req, res) => {
+mcpOAuthRouter.post('/oauth/register', openEndpointRateLimit, (req, res) => {
   noStore(res);
   try {
     res.status(201).json(registerClient(req.body));
@@ -475,12 +547,12 @@ mcpOAuthRouter.post('/oauth/register', (req, res) => {
   }
 });
 
-mcpOAuthRouter.get('/oauth/authorize', (req, res) => {
+mcpOAuthRouter.get('/oauth/authorize', openEndpointRateLimit, (req, res) => {
   res.set({ 'X-Robots-Tag': 'noindex, nofollow', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY' });
   noStore(res);
   let request: AuthRequest;
   try {
-    request = validateAuthRequest(req.query as Record<string, unknown>);
+    request = validateAuthRequest(req.query as Record<string, unknown>, baseUrl(req));
   } catch (err) {
     const e = err as OAuthError & { redirect?: boolean };
     if (e.redirect === false || !(e instanceof OAuthError)) return res.status(400).send(errorPage(e.message));
