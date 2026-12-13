@@ -389,8 +389,23 @@ claude.ai's **Add custom connector** window (and so the Claude apps) takes a nam
 nothing else. For that, `/mcp` also speaks OAuth (`app/server/mcpOAuth.ts`):
 
 1. Claude → **Customize → Connectors → Add custom connector**: any name, URL `https://your-domain.com/mcp`.
-2. Claude opens the app's own approval page. Sign in with the **owner** account and press «אישור».
-3. Claude gets a one-hour token it renews by itself for 30 days of use; the tools stay read-only.
+2. Claude opens the app's own approval page. Sign in with the **owner** account and pick
+   «קריאה בלבד» (read only) or «קריאה ועריכה» (read and edit).
+3. Claude gets a one-hour token it renews by itself for 30 days of use.
+
+With «קריאה ועריכה» the connection also gets four narrow edit tools (scope `mcp:write`), each
+changing one record per call; nothing else can be changed and nothing is deleted:
+
+- `board_mark_not_show` — marks a board entry (a studio job, a rehearsal) as not a show, which
+  takes it off the public board and the crew board. The entry stays in the books; `not_show: false`
+  puts it back. `board_items` lists what is on the boards.
+- `band_update_show_report` — a show's fee without/with VAT and its payment status (up to
+  «התקבל»; the move to the band fund is still done in the app).
+- `band_update_show_cost` — one cost line on a show's expense row.
+- `band_set_crew` — who fills one role on a show (or not needed / empty).
+
+A read-only connection does not see these tools at all, and API keys are always read-only. To
+change a connection from one to the other, remove it in Claude and add it again.
 
 Nothing to configure for the default setup. Optional `.env` settings:
 

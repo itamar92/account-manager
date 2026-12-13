@@ -1023,6 +1023,8 @@ addColumnIfMissing('show_board_items', 'act', 'TEXT');
 // event's own hours, or a club night that runs differently from the club's usual ones.
 addColumnIfMissing('show_board_items', 'doors_time', 'TEXT');
 addColumnIfMissing('show_board_items', 'stage_time', 'TEXT');
+// Marked as not a show (a studio session, a rehearsal): kept off both boards, still in the books.
+addColumnIfMissing('show_board_items', 'not_show', 'INTEGER NOT NULL DEFAULT 0');
 // Tasks the advisor proposed in a chat reply, as a JSON array of { event_id, title, detail,
 // due_date }. Proposals only: they become campaign_tasks rows when the owner accepts them.
 addColumnIfMissing('ai_chat_messages', 'tasks', 'TEXT');

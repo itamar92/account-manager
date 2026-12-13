@@ -452,6 +452,11 @@ export interface BoardItemOverride {
   public_title: string | null;
   ticket_url: string | null;
   hidden: boolean;
+  /**
+   * Marked as not a show at all (a studio session, a rehearsal that landed on the calendar): kept
+   * off both boards, the band's too, while the entry itself stays in the books. Unmarking undoes it.
+   */
+  not_show: boolean;
   call_time: string | null;
   soundcheck_time: string | null;
   doors_time: string | null;
@@ -468,6 +473,7 @@ function overrides(): Map<string, BoardItemOverride> {
     public_title: r.public_title ?? null,
     ticket_url: r.ticket_url ?? null,
     hidden: !!r.hidden,
+    not_show: !!r.not_show,
     call_time: r.call_time ?? null,
     soundcheck_time: r.soundcheck_time ?? null,
     doors_time: r.doors_time ?? null,
@@ -480,7 +486,7 @@ function overrides(): Map<string, BoardItemOverride> {
 }
 
 const EMPTY_OVERRIDE: BoardItemOverride = {
-  public_title: null, ticket_url: null, hidden: false, call_time: null, soundcheck_time: null, doors_time: null,
+  public_title: null, ticket_url: null, hidden: false, not_show: false, call_time: null, soundcheck_time: null, doors_time: null,
   stage_time: null, parking: null, notes: null, region: null, act: null,
 };
 
@@ -523,6 +529,7 @@ export function updateBoardItem(key: string, patch: Record<string, unknown>) {
   const next = { ...current };
   if ('public_title' in patch) next.public_title = optionalText(patch.public_title, 160);
   if ('hidden' in patch) next.hidden = !!patch.hidden;
+  if ('not_show' in patch) next.not_show = !!patch.not_show;
   if ('call_time' in patch) next.call_time = cleanTime(patch.call_time);
   if ('soundcheck_time' in patch) next.soundcheck_time = cleanTime(patch.soundcheck_time);
   if ('doors_time' in patch) next.doors_time = cleanTime(patch.doors_time);
@@ -539,19 +546,21 @@ export function updateBoardItem(key: string, patch: Record<string, unknown>) {
   }
 
   db.prepare(
-    `INSERT INTO show_board_items (item_key, public_title, ticket_url, hidden, call_time, soundcheck_time, doors_time,
-       stage_time, parking, notes, region, act, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    `INSERT INTO show_board_items (item_key, public_title, ticket_url, hidden, not_show, call_time, soundcheck_time,
+       doors_time, stage_time, parking, notes, region, act, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
      ON CONFLICT(item_key) DO UPDATE SET public_title = excluded.public_title, ticket_url = excluded.ticket_url,
-       hidden = excluded.hidden, call_time = excluded.call_time, soundcheck_time = excluded.soundcheck_time,
+       hidden = excluded.hidden, not_show = excluded.not_show, call_time = excluded.call_time, soundcheck_time = excluded.soundcheck_time,
        doors_time = excluded.doors_time, stage_time = excluded.stage_time,
        parking = excluded.parking, notes = excluded.notes, region = excluded.region, act = excluded.act, updated_at = excluded.updated_at`
-  ).run(key, next.public_title, next.ticket_url, next.hidden ? 1 : 0, next.call_time, next.soundcheck_time, next.doors_time,
+  ).run(key, next.public_title, next.ticket_url, next.hidden ? 1 : 0, next.not_show ? 1 : 0, next.call_time, next.soundcheck_time, next.doors_time,
     next.stage_time, next.parking, next.notes, next.region, next.act);
   return boardItems().find((item) => item.key === key) ?? null;
 }
 
 // ---------------------------------------------------------------- assembling the boards
+
+const NOT_SHOW_REASON = 'סומן שזו לא הופעה';
 
 export interface BoardItem {
   key: string;
@@ -577,6 +586,8 @@ export interface BoardItem {
   /** «אופציה»: held for a quote that is not signed yet — on the band's board, never on the public one. */
   is_option: boolean;
   hidden: boolean;
+  /** Marked as not a show: off both boards (see BoardItemOverride.not_show). */
+  not_show: boolean;
   /** Whether it appears on the public board, all things considered. */
   on_public: boolean;
   /** Why not, when it does not. */
@@ -631,7 +642,7 @@ export function boardItems(options: { from?: string } = {}): BoardItem[] {
     const auto = publicTitle(s.venue_locked || !s.calendar_summary ? s.venue : s.calendar_summary);
     const isPrivate = !!s.is_private;
     const option = isOption(s.calendar_summary, s.venue);
-    const offReason = option ? 'אופציה — עוד לא נסגר' : isPrivate ? 'אירוע פרטי'
+    const offReason = o.not_show ? NOT_SHOW_REASON : option ? 'אופציה — עוד לא נסגר' : isPrivate ? 'אירוע פרטי'
       : o.hidden ? 'הוסתר ידנית'
         : !settings.include_band ? `הופעות ${bandName} לא מוצגות` : null;
     const parsed = parseLogistics(s.calendar_description);
@@ -642,7 +653,7 @@ export function boardItems(options: { from?: string } = {}): BoardItem[] {
       place: splitLocation(s.location), ticket_url: s.ticket_url ?? null,
       ...regionOf(o, s.location, auto, s.venue),
       ...actOf(o, finder, bandName, s.calendar_summary, s.venue),
-      is_private: isPrivate, is_option: option, hidden: o.hidden, on_public: !offReason, off_reason: offReason,
+      is_private: isPrivate, is_option: option, hidden: o.hidden, not_show: o.not_show, on_public: !offReason, off_reason: offReason,
       override: o, parsed, ...hoursOf(o, autoHours(s.start_time, parsed, venueHours, isPrivate)),
     });
   }
@@ -669,7 +680,7 @@ export function boardItems(options: { from?: string } = {}): BoardItem[] {
     const isPrivate = !!w.calendar_private || looksPrivate(w.description);
     const option = isOption(w.calendar_summary, w.description);
     const clientOff = excluded.has(w.client_id);
-    const offReason = option ? 'אופציה — עוד לא נסגר' : isPrivate ? 'אירוע פרטי'
+    const offReason = o.not_show ? NOT_SHOW_REASON : option ? 'אופציה — עוד לא נסגר' : isPrivate ? 'אירוע פרטי'
       : o.hidden ? 'הוסתר ידנית'
         : clientOff ? `${w.client_name || 'הלקוח'} לא מוצג בלוח` : null;
     items.push({
@@ -678,7 +689,7 @@ export function boardItems(options: { from?: string } = {}): BoardItem[] {
       place: splitLocation(w.location), ticket_url: o.ticket_url,
       ...regionOf(o, w.location, auto, w.description),
       ...actOf(o, finder, rule?.name ?? null, w.calendar_summary, w.description),
-      is_private: isPrivate, is_option: option, hidden: o.hidden, on_public: !offReason, off_reason: offReason,
+      is_private: isPrivate, is_option: option, hidden: o.hidden, not_show: o.not_show, on_public: !offReason, off_reason: offReason,
       override: o, parsed: null,
       ...hoursOf(o, autoHours(w.start_time, null,
         venueHoursFor(settings.venue_hours, w.description, w.calendar_summary, w.location), isPrivate)),
@@ -758,7 +769,7 @@ export function crewBoard(token: string) {
   // «כל ההופעות» on the band's board reaches back to the start of last year's same month, so the
   // band can look up who played a show they already did; «קרובות» starts at today.
   const from = `${Number(today.slice(0, 4)) - 1}${today.slice(4, 8)}01`;
-  const shows = boardItems({ from }).filter((item) => item.source === 'band').map((item) => {
+  const shows = boardItems({ from }).filter((item) => item.source === 'band' && !item.not_show).map((item) => {
     const id = item.key.split(':')[1];
     const row = db.prepare('SELECT * FROM band_events WHERE id = ?').get(id) as any;
     const crew = staff(id);

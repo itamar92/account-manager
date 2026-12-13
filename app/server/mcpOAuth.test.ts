@@ -40,12 +40,12 @@ function newClient() {
   return o.registerClient({ client_name: 'Claude', redirect_uris: [CALLBACK] }).client_id;
 }
 
-function codeFor(clientId: string, userId = OWNER) {
+function codeFor(clientId: string, userId = OWNER, allowWrite = false) {
   const request = o.validateAuthRequest({
     client_id: clientId, redirect_uri: CALLBACK, response_type: 'code',
     code_challenge: o.pkceChallenge(VERIFIER), code_challenge_method: 'S256', state: 'xyz',
   });
-  return o.issueCode(request, userId);
+  return o.issueCode(request, userId, allowWrite);
 }
 
 test('redirects go back to Claude or a local tool only', () => {
@@ -78,7 +78,8 @@ test('code → tokens with the right verifier, once', () => {
   const fresh = codeFor(id);
   const tokens = o.exchangeCode({ code: fresh, client_id: id, redirect_uri: CALLBACK, code_verifier: VERIFIER });
   assert.equal(tokens.token_type, 'Bearer');
-  assert.deepEqual(o.verifyAccessToken(tokens.access_token), { userId: OWNER, clientId: id });
+  assert.equal(tokens.scope, 'mcp:read');
+  assert.deepEqual(o.verifyAccessToken(tokens.access_token), { userId: OWNER, clientId: id, scopes: ['mcp:read'] });
   expectOAuth(() => o.exchangeCode({ code: fresh, client_id: id, redirect_uri: CALLBACK, code_verifier: VERIFIER }), 'invalid_grant');
 });
 
@@ -88,6 +89,15 @@ test('refresh tokens rotate', () => {
   const second = o.refreshTokens({ refresh_token: first.refresh_token, client_id: id });
   assert.ok(o.verifyAccessToken(second.access_token));
   expectOAuth(() => o.refreshTokens({ refresh_token: first.refresh_token, client_id: id }), 'invalid_grant');
+});
+
+test('editing is granted only when the owner chose it, and survives a refresh', () => {
+  const id = newClient();
+  const first = o.exchangeCode({ code: codeFor(id, OWNER, true), client_id: id, redirect_uri: CALLBACK, code_verifier: VERIFIER });
+  assert.equal(first.scope, 'mcp:read mcp:write');
+  assert.deepEqual(o.verifyAccessToken(first.access_token)!.scopes, ['mcp:read', 'mcp:write']);
+  const second = o.refreshTokens({ refresh_token: first.refresh_token, client_id: id });
+  assert.deepEqual(o.verifyAccessToken(second.access_token)!.scopes, ['mcp:read', 'mcp:write']);
 });
 
 test('only the owner gets a working token', () => {

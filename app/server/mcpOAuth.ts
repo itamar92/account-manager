@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS oauth_codes (
   redirect_uri TEXT NOT NULL,
   code_challenge TEXT NOT NULL,
   resource TEXT,
+  scope TEXT NOT NULL DEFAULT 'mcp:read',
   expires_at TEXT NOT NULL
 );
 
@@ -55,6 +56,7 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
   client_id TEXT NOT NULL REFERENCES oauth_clients(id) ON DELETE CASCADE,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   resource TEXT,
+  scope TEXT NOT NULL DEFAULT 'mcp:read',
   expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -65,6 +67,25 @@ const REFRESH_TTL_S = 30 * 24 * 3600;
 const CODE_TTL_S = 600;
 const PENDING_TTL_MS = 10 * 60 * 1000;
 export const MCP_SCOPE = 'mcp:read';
+/**
+ * The few edits the MCP server allows (see the write tools in mcpTools.ts). Granted only when the
+ * owner picks «קריאה ועריכה» on the consent page — whatever scope the client asked for — so a
+ * connection is read-only unless the owner chose otherwise for it.
+ */
+export const MCP_WRITE_SCOPE = 'mcp:write';
+const ALL_SCOPES = [MCP_SCOPE, MCP_WRITE_SCOPE];
+const scopeList = (scope: unknown): string[] =>
+  String(scope ?? '').split(/\s+/).filter((s) => ALL_SCOPES.includes(s));
+
+declare global {
+  // eslint-disable-next-line @typescript-eslint/no-namespace
+  namespace Express {
+    interface Request {
+      /** What the caller of /mcp may do: always mcp:read, plus mcp:write when the owner granted it. */
+      mcpScopes?: string[];
+    }
+  }
+}
 
 export const oauthEnabled = () => (process.env.MCP_OAUTH || '').trim().toLowerCase() !== 'off';
 
@@ -148,7 +169,7 @@ export function registerClient(body: any) {
     grant_types: ['authorization_code', 'refresh_token'],
     response_types: ['code'],
     token_endpoint_auth_method: 'none',
-    scope: MCP_SCOPE,
+    scope: ALL_SCOPES.join(' '),
   };
 }
 
@@ -198,25 +219,29 @@ export function validateAuthRequest(q: Record<string, unknown>): AuthRequest {
 }
 
 /** One authorization code, valid for ten minutes, for one client, one redirect and one user. */
-export function issueCode(request: AuthRequest, userId: string): string {
+export function issueCode(request: AuthRequest, userId: string, allowWrite = false): string {
   const code = newSecret('amcode_');
+  const scope = allowWrite ? ALL_SCOPES.join(' ') : MCP_SCOPE;
   db.prepare(
-    `INSERT INTO oauth_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, resource, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(sha256(code), request.clientId, userId, request.redirectUri, request.codeChallenge, request.resource ?? null, isoIn(CODE_TTL_S));
+    `INSERT INTO oauth_codes (code_hash, client_id, user_id, redirect_uri, code_challenge, resource, scope, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(sha256(code), request.clientId, userId, request.redirectUri, request.codeChallenge, request.resource ?? null, scope,
+    isoIn(CODE_TTL_S));
   return code;
 }
 
 // ---------- tokens ----------
 
-function issueTokens(clientId: string, userId: string, resource: string | null) {
+function issueTokens(clientId: string, userId: string, resource: string | null, scopeText: unknown) {
   const access = newSecret('amo_');
   const refresh = newSecret('amr_');
+  // Read is always there; anything unknown in a stored scope is dropped rather than trusted.
+  const scope = [...new Set([MCP_SCOPE, ...scopeList(scopeText)])].join(' ');
   const insert = db.prepare(
-    'INSERT INTO oauth_tokens (token_hash, kind, client_id, user_id, resource, expires_at) VALUES (?, ?, ?, ?, ?, ?)'
+    'INSERT INTO oauth_tokens (token_hash, kind, client_id, user_id, resource, scope, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
   );
-  insert.run(sha256(access), 'access', clientId, userId, resource, isoIn(ACCESS_TTL_S));
-  insert.run(sha256(refresh), 'refresh', clientId, userId, resource, isoIn(REFRESH_TTL_S));
+  insert.run(sha256(access), 'access', clientId, userId, resource, scope, isoIn(ACCESS_TTL_S));
+  insert.run(sha256(refresh), 'refresh', clientId, userId, resource, scope, isoIn(REFRESH_TTL_S));
   db.prepare("UPDATE oauth_clients SET last_used_at = datetime('now') WHERE id = ?").run(clientId);
   // Housekeeping, cheap at this size: nothing expired is ever read again.
   db.prepare("DELETE FROM oauth_tokens WHERE expires_at < ?").run(new Date().toISOString());
@@ -226,7 +251,7 @@ function issueTokens(clientId: string, userId: string, resource: string | null) 
     token_type: 'Bearer',
     expires_in: ACCESS_TTL_S,
     refresh_token: refresh,
-    scope: MCP_SCOPE,
+    scope,
   };
 }
 
@@ -245,7 +270,7 @@ export function exchangeCode(p: { code?: unknown; client_id?: unknown; redirect_
   if (p.redirect_uri !== undefined && p.redirect_uri !== row.redirect_uri) throw new OAuthError('invalid_grant', 'redirect_uri does not match');
   if (pkceChallenge(p.code_verifier) !== row.code_challenge) throw new OAuthError('invalid_grant', 'PKCE verification failed');
   if (!userIsOwner(row.user_id)) throw new OAuthError('invalid_grant', 'user is no longer allowed');
-  return issueTokens(row.client_id, row.user_id, row.resource);
+  return issueTokens(row.client_id, row.user_id, row.resource, row.scope);
 }
 
 export function refreshTokens(p: { refresh_token?: unknown; client_id?: unknown }) {
@@ -257,15 +282,15 @@ export function refreshTokens(p: { refresh_token?: unknown; client_id?: unknown 
   if (!row || expired(row.expires_at)) throw new OAuthError('invalid_grant', 'refresh token is invalid or expired');
   if (p.client_id !== undefined && p.client_id !== row.client_id) throw new OAuthError('invalid_grant', 'refresh token was issued to another client');
   if (!userIsOwner(row.user_id)) throw new OAuthError('invalid_grant', 'user is no longer allowed');
-  return issueTokens(row.client_id, row.user_id, row.resource);
+  return issueTokens(row.client_id, row.user_id, row.resource, row.scope);
 }
 
 /** The user behind a live access token, or null. */
-export function verifyAccessToken(token: string): { userId: string; clientId: string } | null {
-  const row = db.prepare("SELECT client_id, user_id, expires_at FROM oauth_tokens WHERE token_hash = ? AND kind = 'access'")
-    .get(sha256(token)) as { client_id: string; user_id: string; expires_at: string } | undefined;
+export function verifyAccessToken(token: string): { userId: string; clientId: string; scopes: string[] } | null {
+  const row = db.prepare("SELECT client_id, user_id, scope, expires_at FROM oauth_tokens WHERE token_hash = ? AND kind = 'access'")
+    .get(sha256(token)) as { client_id: string; user_id: string; scope: string | null; expires_at: string } | undefined;
   if (!row || expired(row.expires_at) || !userIsOwner(row.user_id)) return null;
-  return { userId: row.user_id, clientId: row.client_id };
+  return { userId: row.user_id, clientId: row.client_id, scopes: [...new Set([MCP_SCOPE, ...scopeList(row.scope)])] };
 }
 
 /** Cuts a connected client off: its registration and every token it holds. */
@@ -276,7 +301,8 @@ export function revokeClient(id: string): boolean {
 export function listClients() {
   return db.prepare(
     `SELECT c.id, c.name, c.created_at, c.last_used_at,
-            (SELECT COUNT(*) FROM oauth_tokens t WHERE t.client_id = c.id AND t.kind = 'refresh') AS active_grants
+            (SELECT COUNT(*) FROM oauth_tokens t WHERE t.client_id = c.id AND t.kind = 'refresh') AS active_grants,
+            (SELECT MAX(t.scope LIKE '%mcp:write%') FROM oauth_tokens t WHERE t.client_id = c.id) AS can_edit
      FROM oauth_clients c ORDER BY c.created_at`
   ).all();
 }
@@ -289,7 +315,11 @@ export function listClients() {
  * where to start signing in.
  */
 export function requireMcpAuth(req: Request, res: Response, next: NextFunction) {
-  if (typeof req.headers['x-api-key'] === 'string' && req.headers['x-api-key']) return requireApiKey(req, res, next);
+  // An API key reads only: the edits are for a connection the owner approved as such.
+  if (typeof req.headers['x-api-key'] === 'string' && req.headers['x-api-key']) {
+    req.mcpScopes = [MCP_SCOPE];
+    return requireApiKey(req, res, next);
+  }
 
   const header = req.headers.authorization;
   const bearer = typeof header === 'string' && /^Bearer\s+/i.test(header) ? header.replace(/^Bearer\s+/i, '').trim() : '';
@@ -297,6 +327,7 @@ export function requireMcpAuth(req: Request, res: Response, next: NextFunction) 
     const who = verifyAccessToken(bearer);
     if (who) {
       req.apiKeyName = `oauth:${who.clientId}`;
+      req.mcpScopes = who.scopes;
       return next();
     }
   }
@@ -365,12 +396,14 @@ function consentPage(pendingId: string, request: AuthRequest) {
   const host = new URL(request.redirectUri).host;
   return page('אישור גישה', `
     <h1>לאשר גישה?</h1>
-    <p><b>${escapeHtml(request.clientName)}</b> יוכל לקרוא את נתוני העסק והלהקה: הופעות, הכנסות, הוצאות, צוות וקמפיינים. הוא לא יוכל לשנות שום דבר.</p>
+    <p><b>${escapeHtml(request.clientName)}</b> יוכל לקרוא את נתוני העסק והלהקה: הופעות, הכנסות, הוצאות, צוות וקמפיינים.</p>
+    <p>בקריאה ועריכה הוא יוכל גם לעשות את השינויים האלה, אחד בכל פעם: לסמן רשומה בלוח ההופעות שהיא לא הופעה (וגם לבטל את הסימון), לעדכן סכום הכנסה, סטטוס תשלום או שורת עלות של הופעה, ולהחליף איש צוות בהופעה. שום דבר אחר לא ניתן לשינוי, ושום דבר לא נמחק.</p>
     <p>אחרי האישור תחזור אל <code>${escapeHtml(host)}</code>.</p>
     <form method="post" action="/oauth/authorize">
       <input type="hidden" name="pending" value="${escapeHtml(pendingId)}">
       <div class="row">
-        <button class="primary" type="submit" name="action" value="approve">אישור</button>
+        <button class="primary" type="submit" name="action" value="approve">קריאה בלבד</button>
+        <button class="secondary" type="submit" name="action" value="approve_write">קריאה ועריכה</button>
         <button class="secondary" type="submit" name="action" value="deny">ביטול</button>
       </div>
     </form>`);
@@ -400,7 +433,7 @@ const protectedResource = (req: Request, res: Response) => {
   res.json({
     resource: `${base}/mcp`,
     authorization_servers: [base],
-    scopes_supported: [MCP_SCOPE],
+    scopes_supported: ALL_SCOPES,
     bearer_methods_supported: ['header'],
     resource_name: 'Account Manager',
   });
@@ -415,7 +448,7 @@ const authServerMetadata = (req: Request, res: Response) => {
     authorization_endpoint: `${base}/oauth/authorize`,
     token_endpoint: `${base}/oauth/token`,
     registration_endpoint: `${base}/oauth/register`,
-    scopes_supported: [MCP_SCOPE],
+    scopes_supported: ALL_SCOPES,
     response_types_supported: ['code'],
     grant_types_supported: ['authorization_code', 'refresh_token'],
     token_endpoint_auth_methods_supported: ['none'],
@@ -498,8 +531,8 @@ mcpOAuthRouter.post(
     if (action === 'deny') {
       return redirectWith(res, request.redirectUri, { error: 'access_denied', state: request.state }, baseUrl(req));
     }
-    if (action === 'approve') {
-      const code = issueCode(request, req.user!.id);
+    if (action === 'approve' || action === 'approve_write') {
+      const code = issueCode(request, req.user!.id, action === 'approve_write');
       return redirectWith(res, request.redirectUri, { code, state: request.state }, baseUrl(req));
     }
     return res.status(400).send(errorPage('פעולה לא מוכרת.'));
