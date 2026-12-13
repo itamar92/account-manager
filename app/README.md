@@ -2,7 +2,8 @@
 
 Unified accounting dashboard: a small business's books (clients → works → invoices →
 Israeli VAT and income tax) and a second set of books for a sub-business — a band, by
-default — in one app, with an external API and a read-only MCP server for AI agents.
+default — in one app, with an external API and an MCP server for AI agents (read-only, plus a few narrow
+edits on a connection the owner approves for editing).
 The main README at the repository root is the place to start; this file is the detailed
 design of the web app.
 
@@ -1053,17 +1054,20 @@ The VAPID keys are generated on first use (private half sealed with the app secr
 `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` are set. The inbox count is also shown as the badge on
 the home-screen icon where the platform supports it.
 
-## MCP server (`/mcp`) — read-only access for AI agents
+## MCP server (`/mcp`) — access for AI agents
 
 Lets an outside AI agent — Claude Desktop, claude.ai, anything that speaks
 [MCP](https://modelcontextprotocol.io) — read this app's data and answer questions against it,
 the way the in-app advisor does for campaigns but across the whole dataset.
 
-**Everything it exposes is a read.** There is no write path: not a guarded one, not a "safe"
-subset. An assistant that can tell you a client is overdue is useful; an assistant that can issue
-an invoice because a web page it read told it to is a liability, and the app's own UI is three
-clicks away. The tool list in `server/mcpTools.ts` is the entire authorization surface — a tool
-that is not in that file does not exist.
+**Almost everything it exposes is a read.** An assistant that can tell you a client is overdue is
+useful; an assistant that can issue an invoice because a web page it read told it to is a
+liability, and the app's own UI is three clicks away. The exceptions are four narrow edits the
+owner asked for (below), each changing one record per call, none deleting, sending or paying
+anything, and all of them hidden from and refused to any connection that was not approved for
+editing (OAuth scope `mcp:write`; API keys are always read-only). The tool list in
+`server/mcpTools.ts` is the entire authorization surface — a tool that is not in that file does
+not exist.
 
 Every tool calls the same reader the browser's own screens call (`queries.ts`, `reports.ts`,
 `metaSync.ts`, …), so the agent and the screen can never disagree about what a number is.
@@ -1082,6 +1086,16 @@ Every tool calls the same reader the browser's own screens call (`queries.ts`, `
 | `band_ad_analysis` | Ad spend per show against tickets and revenue |
 | `band_campaigns` | Meta campaigns, their mappings, and daily spend curves |
 | `band_campaign_advice` | The last stored verdict from the in-app advisor |
+| `board_items` | Every upcoming entry on the public and crew show boards, and why it is or isn't on each |
+
+Edit tools, on a connection approved with «קריאה ועריכה» only:
+
+| Tool | Changes |
+|------|---------|
+| `board_mark_not_show` | Marks a board entry as not a show (a studio job, a rehearsal): off both boards, still in the books; undoable |
+| `band_update_show_report` | One show's fee without/with VAT and payment status (not the move to the band fund) |
+| `band_update_show_cost` | One cost line on one show's expense row |
+| `band_set_crew` | Who fills one role on one show, or not needed / empty |
 
 Results are capped at 500 rows per call (`truncated: true` says when the cap bit), so one broad
 question cannot pull the whole database into a context window.

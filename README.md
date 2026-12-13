@@ -45,8 +45,10 @@ environment variables, and it is yours.
   figures over SSH and never touches the data.
 - **General expenses** the band carries outside any show, and who fronted them.
 
-**For AI agents**: a read-only MCP server exposes the whole dataset as tools, so Claude
-Desktop (or anything that speaks MCP) can answer questions against the real numbers.
+**For AI agents**: an MCP server exposes the whole dataset as read tools, so Claude
+Desktop or claude.ai (or anything that speaks MCP) can answer questions against the real numbers.
+A connection the owner approves for editing also gets a few narrow edits: taking a non-show off
+the boards, filling in a show's figures, and swapping a crew member.
 
 ## Stack
 

@@ -2,9 +2,10 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { loadUser, requireApiKey } from './server/auth.js';
+import { loadUser } from './server/auth.js';
 import { router, apiV1 } from './server/routes.js';
 import { mcpHttpHandler } from './server/mcpServer.js';
+import { mcpOAuthAdminRouter, mcpOAuthRouter, requireMcpAuth } from './server/mcpOAuth.js';
 import { runSeed } from './server/seed.js';
 import { getSetting } from './server/db.js';
 import { backfillBand } from './server/band.js';
@@ -67,6 +68,8 @@ app.use('/api/show-board', showBoardRouter);
 app.use('/api/public/campaign-tasks', express.urlencoded({ extended: false }), publicCampaignTaskRouter);
 // Push notifications: devices, preferences, and the preview of what is due (all logged-in).
 app.use('/api/notifications', notificationsRouter);
+// Owner-only list and revoke of the Claude connections signed in through OAuth (server/mcpOAuth.ts).
+app.use('/api', mcpOAuthAdminRouter);
 app.use('/api', router);
 
 // The page a client's link opens. Kept out of search engines, and it passes its own address on
@@ -76,11 +79,15 @@ app.use(['/q', '/board', '/crew'], (_req, res, next) => {
   next();
 });
 
-// Read-only MCP endpoint, for AI agents (Claude Desktop and anything else that speaks MCP).
-// Authenticated with the same X-API-Key mechanism as /api/v1 — a key created in
-// Settings → מפתחות API — so revoking a key cuts an agent off exactly like any other client.
+// MCP endpoint, for AI agents (Claude Desktop and anything else that speaks MCP).
+// Authenticated either with the same X-API-Key mechanism as /api/v1 — a key created in
+// Settings → מפתחות API — or with an OAuth token, which is how claude.ai's custom connectors sign
+// in when all they are given is this address (server/mcpOAuth.ts: discovery, registration, the
+// owner's approval page and the token endpoint). An API key reads only; an OAuth
+// token can also use the narrow edit tools when the owner approved it for editing (mcp:write).
 // Mounted here rather than inside the API routers because it speaks JSON-RPC, not REST.
-app.all('/mcp', requireApiKey, mcpHttpHandler);
+app.use(mcpOAuthRouter);
+app.all('/mcp', requireMcpAuth, mcpHttpHandler);
 
 // The web-app manifest, built per request so the home-screen icon carries the name chosen in
 // Settings → כללי. Served ahead of the static files and the Vite middleware alike.

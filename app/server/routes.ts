@@ -1488,9 +1488,17 @@ router.post('/band/events', requireOwner, handle((req, res) => {
 
 
 router.put('/band/events/:id', requireOwner, handle((req, res) => {
-  const existing = getEvent(req.params.id) as any;
-  if (!existing) return res.status(404).json({ error: 'event not found' });
-  const body = req.body || {};
+  res.json({ event: updateBandEvent(req.params.id, req.body || {}) });
+}));
+
+/**
+ * Saves a patch to one show — the screen's edit and the MCP tool that fills in a show's report
+ * both come through here, so a figure typed in either place lands the same way. Throws with a
+ * status (404 / 400) as the routes' `handle` expects.
+ */
+export function updateBandEvent(id: string, body: any) {
+  const existing = getEvent(id) as any;
+  if (!existing) throw Object.assign(new Error('event not found'), { status: 404 });
   const b = { ...existing, ...body };
 
   // Typing a share by hand takes the division over; asking for 'auto' hands it back.
@@ -1524,7 +1532,7 @@ router.put('/band/events/:id', requireOwner, handle((req, res) => {
     income.pre, income.gross,
     b.receiver, b.invoice, b.has_commission ? 1 : 0, normalizeCommissionPercent(b.commission_percent),
     b.paid_to_musicians ? 1 : 0, divisionMode, paymentStatus, fundTransfer,
-    venueLocked, req.params.id
+    venueLocked, id
   );
 
   // A share patch names only the members it changes, so it is merged over what is stored
@@ -1532,22 +1540,22 @@ router.put('/band/events/:id', requireOwner, handle((req, res) => {
   if (patchedShares) {
     const unknown = Object.keys(patchedShares).filter((key) => !bandMemberByKey(key));
     if (unknown.length > 0) {
-      return res.status(400).json({ error: `חבר לא מוכר: ${unknown.join(', ')}` });
+      throw Object.assign(new Error(`חבר לא מוכר: ${unknown.join(', ')}`), { status: 400 });
     }
-    setEventShares(req.params.id, { ...eventShares(req.params.id), ...patchedShares });
+    setEventShares(id, { ...eventShares(id), ...patchedShares });
   }
 
   // Private or not: true / false is the owner's decision, 'auto' (or null) hands it back to the
   // detection. A rename can change what the detection reads, so it runs again either way.
-  if (body.is_private === 'auto' || body.is_private === null) setPrivate(req.params.id, null);
-  else if (body.is_private !== undefined) setPrivate(req.params.id, !!body.is_private);
-  else refreshPrivate(req.params.id);
+  if (body.is_private === 'auto' || body.is_private === null) setPrivate(id, null);
+  else if (body.is_private !== undefined) setPrivate(id, !!body.is_private);
+  else refreshPrivate(id);
 
-  const updated = getEvent(req.params.id);
+  const updated = getEvent(id);
   ensureExpenseRow(updated);
   syncExpenseLabel(updated);
-  res.json({ event: recomputeEvent(req.params.id) });
-}));
+  return recomputeEvent(id);
+}
 
 router.delete('/band/events/:id', requireOwner, handle((req, res) => {
   // Excluding is the default: deleting a synced show without it just invites the next sync
@@ -1605,9 +1613,13 @@ router.delete('/band/event-expenses/:id', requireOwner, handle((req, res) => {
 }));
 
 router.put('/band/event-expenses/:id', requireOwner, handle((req, res) => {
-  const existing = db.prepare('SELECT * FROM band_event_expenses WHERE id = ?').get(req.params.id) as any;
-  if (!existing) return res.status(404).json({ error: 'expense row not found' });
-  const body = req.body || {};
+  res.json(updateEventExpense(req.params.id, req.body || {}));
+}));
+
+/** Saves a patch to one expense row; shared by the screen and the MCP cost-line tool. */
+export function updateEventExpense(id: string, body: any) {
+  const existing = db.prepare('SELECT * FROM band_event_expenses WHERE id = ?').get(id) as any;
+  if (!existing) throw Object.assign(new Error('expense row not found'), { status: 404 });
 
   const sets: string[] = [];
   const params: any[] = [];
@@ -1641,7 +1653,7 @@ router.put('/band/event-expenses/:id', requireOwner, handle((req, res) => {
   }
 
   if (sets.length) {
-    db.prepare(`UPDATE band_event_expenses SET ${sets.join(', ')} WHERE id = ?`).run(...params, req.params.id);
+    db.prepare(`UPDATE band_event_expenses SET ${sets.join(', ')} WHERE id = ?`).run(...params, id);
   }
   // Handing the lock back means asking for Meta's figure again, so it is restored right away
   // rather than at whatever point somebody next runs a sync.
@@ -1652,11 +1664,11 @@ router.put('/band/event-expenses/:id', requireOwner, handle((req, res) => {
     syncLinePayments(existing.event_id);
   }
   if (existing.event_id) recomputeEvent(existing.event_id);
-  res.json({
-    expense: db.prepare('SELECT * FROM band_event_expenses WHERE id = ?').get(req.params.id),
+  return {
+    expense: db.prepare('SELECT * FROM band_event_expenses WHERE id = ?').get(id),
     event: existing.event_id ? withShares(getEvent(existing.event_id)) : null,
-  });
-}));
+  };
+}
 
 /** Turns a show id into the label the expense row displays; '' means the general bucket. */
 function generalExpenseEvent(eventId: unknown): { event_id: string | null; event: string } {

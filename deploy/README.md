@@ -383,6 +383,40 @@ through the tunnel is the only way in. The key lands in `~/.claude.json` in the 
 in the same settings page if the account is ever compromised, and give the VM its own key so
 revoking it costs nothing elsewhere.
 
+### Or connect claude.ai with just the address (OAuth)
+
+claude.ai's **Add custom connector** window (and so the Claude apps) takes a name and a URL and
+nothing else. For that, `/mcp` also speaks OAuth (`app/server/mcpOAuth.ts`):
+
+1. Claude → **Customize → Connectors → Add custom connector**: any name, URL `https://your-domain.com/mcp`.
+2. Claude opens the app's own approval page. Sign in with the **owner** account and pick
+   «קריאה בלבד» (read only) or «קריאה ועריכה» (read and edit).
+3. Claude gets a one-hour token it renews by itself for 30 days of use.
+
+With «קריאה ועריכה» the connection also gets four narrow edit tools (scope `mcp:write`), each
+changing one record per call; nothing else can be changed and nothing is deleted:
+
+- `board_mark_not_show` — marks a board entry (a studio job, a rehearsal) as not a show, which
+  takes it off the public board and the crew board. The entry stays in the books; `not_show: false`
+  puts it back. `board_items` lists what is on the boards.
+- `band_update_show_report` — a show's fee without/with VAT and its payment status (up to
+  «התקבל»; the move to the band fund is still done in the app).
+- `band_update_show_cost` — one cost line on a show's expense row.
+- `band_set_crew` — who fills one role on a show (or not needed / empty).
+
+A read-only connection does not see these tools at all, and API keys are always read-only. To
+change a connection from one to the other, remove it in Claude and add it again.
+
+Nothing to configure for the default setup. Optional `.env` settings:
+
+- `MCP_PUBLIC_URL` — the address Claude was given, if the request's own host is not it.
+- `MCP_OAUTH_REDIRECT_HOSTS` — extra hosts a code may be sent back to (comma-separated). claude.ai,
+  claude.com and localhost are always allowed; nothing else is unless listed.
+- `MCP_OAUTH=off` — switches the OAuth flow off; `/mcp` then takes API keys only.
+
+To see or cut off a connection: `GET /api/mcp-oauth/clients` and `DELETE /api/mcp-oauth/clients/:id`
+(owner only). Changing the owner's role away from owner also stops every token at once.
+
 If Cloudflare Access is in front (§7), `/mcp` needs the bypass policy described there. Without it
 Access answers with a 302 to its login page and the server shows as `failed` with an HTML parse
 error rather than a clean 401.
@@ -460,6 +494,10 @@ One catch: **exclude `/api/v1` and `/mcp`**, or the `X-API-Key` calls behind the
 the Morning integration and the MCP server that Claude Desktop connects to — will
 be intercepted by Access and fail. Add a Bypass policy for those paths, or a
 service-token policy if you want them authenticated at the edge too.
+
+For claude.ai's OAuth sign-in the bypass also needs `/.well-known/oauth-protected-resource*`,
+`/.well-known/oauth-authorization-server*` and `/oauth/*`. The approval page at
+`/oauth/authorize` asks for the owner's password itself, so leaving it outside Access is safe.
 
 **Clients' quote links need the same.** A client opening a quote from WhatsApp or an email has
 no Access login, so add a Bypass policy for `/q/*`, `/api/public/*` and `/assets/*` (the page's

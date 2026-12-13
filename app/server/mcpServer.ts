@@ -1,8 +1,9 @@
 /**
  * MCP (Model Context Protocol) server — how an outside AI agent reads this app.
  *
- * Claude Desktop, claude.ai and anything else that speaks MCP can connect and call the read-only
- * tools in `mcpTools.ts`. Two transports, one implementation: this module handles JSON-RPC frames
+ * Claude Desktop, claude.ai and anything else that speaks MCP can connect and call the tools in
+ * `mcpTools.ts`: the read tools for everyone who gets in, and the few narrow write tools only for a
+ * connection whose token carries the `mcp:write` scope (see `mcpOAuth.ts`). Two transports, one implementation: this module handles JSON-RPC frames
  * and does not care whether they arrived over HTTP (the `/mcp` endpoint, for hosted clients) or
  * over a pipe (the stdio bridge in `../bin/mcp-bridge.mjs`, for Claude Desktop). The bridge is a
  * dumb relay precisely because the protocol lives here.
@@ -16,7 +17,18 @@
  */
 
 import type { Request, Response } from 'express';
-import { MCP_SERVER_INFO, MCP_TOOLS, TOOLS_BY_NAME } from './mcpTools.js';
+import { MCP_SERVER_INFO, MCP_TOOLS, TOOLS_BY_NAME, type McpTool } from './mcpTools.js';
+import { MCP_WRITE_SCOPE } from './mcpOAuth.js';
+
+/** Who is asking: whether this caller may use the write tools. Read-only unless said otherwise. */
+export interface McpContext {
+  canWrite: boolean;
+}
+
+const READ_ONLY: McpContext = { canWrite: false };
+
+/** A write tool is not listed, and cannot be called, without the write scope. */
+const allowed = (tool: McpTool, ctx: McpContext) => !tool.write || ctx.canWrite;
 
 /**
  * Protocol revisions this server can speak, newest first.
@@ -59,7 +71,7 @@ const fail = (id: string | number | null, code: number, message: string): JsonRp
  * all. `notifications/initialized` is the one every client sends, and answering it is a protocol
  * error rather than a harmless extra.
  */
-export function handleRpc(message: JsonRpcRequest): JsonRpcResponse | null {
+export function handleRpc(message: JsonRpcRequest, ctx: McpContext = READ_ONLY): JsonRpcResponse | null {
   const id = message?.id ?? null;
   const isNotification = message?.id === undefined || message?.id === null;
 
@@ -78,7 +90,7 @@ export function handleRpc(message: JsonRpcRequest): JsonRpcResponse | null {
         // Tools only, and the list never changes at runtime — hence no listChanged.
         capabilities: { tools: {} },
         serverInfo: { name: MCP_SERVER_INFO.name, version: MCP_SERVER_INFO.version },
-        instructions: MCP_SERVER_INFO.instructions,
+        instructions: ctx.canWrite ? MCP_SERVER_INFO.writeInstructions : MCP_SERVER_INFO.instructions,
       });
     }
 
@@ -91,10 +103,14 @@ export function handleRpc(message: JsonRpcRequest): JsonRpcResponse | null {
 
     case 'tools/list':
       return ok(id, {
-        tools: MCP_TOOLS.map((tool) => ({
+        tools: MCP_TOOLS.filter((tool) => allowed(tool, ctx)).map((tool) => ({
           name: tool.name,
           description: tool.description,
           inputSchema: tool.inputSchema,
+          // Hints for the client's own confirmation UI; the scope check above is what enforces.
+          annotations: tool.write
+            ? { readOnlyHint: false, destructiveHint: false, idempotentHint: true }
+            : { readOnlyHint: true },
         })),
       });
 
@@ -102,6 +118,9 @@ export function handleRpc(message: JsonRpcRequest): JsonRpcResponse | null {
       const name = message.params?.name;
       const tool = typeof name === 'string' ? TOOLS_BY_NAME.get(name) : undefined;
       if (!tool) return fail(id, INVALID_PARAMS, `unknown tool: ${name}`);
+      if (!allowed(tool, ctx)) {
+        return fail(id, INVALID_PARAMS, `${tool.name} changes data; this connection was approved for reading only`);
+      }
 
       try {
         const data = tool.handler(message.params?.arguments ?? {});
@@ -154,6 +173,7 @@ export function mcpHttpHandler(req: Request, res: Response) {
     return res.status(405).end();
   }
 
+  const ctx: McpContext = { canWrite: !!req.mcpScopes?.includes(MCP_WRITE_SCOPE) };
   const body = req.body;
   if (body === undefined || body === null || typeof body !== 'object') {
     return res.status(400).json({ jsonrpc: '2.0', id: null, error: { code: PARSE_ERROR, message: 'invalid JSON body' } });
@@ -163,12 +183,12 @@ export function mcpHttpHandler(req: Request, res: Response) {
     // A batch is answered with an array of only the messages that had an id; a batch made
     // entirely of notifications gets 202 and no body, same as a single one.
     if (Array.isArray(body)) {
-      const replies = body.map(handleRpc).filter((r): r is JsonRpcResponse => r !== null);
+      const replies = body.map((m) => handleRpc(m, ctx)).filter((r): r is JsonRpcResponse => r !== null);
       if (replies.length === 0) return res.status(202).end();
       return res.json(replies);
     }
 
-    const reply = handleRpc(body as JsonRpcRequest);
+    const reply = handleRpc(body as JsonRpcRequest, ctx);
     if (reply === null) return res.status(202).end();
     return res.json(reply);
   } catch (err) {

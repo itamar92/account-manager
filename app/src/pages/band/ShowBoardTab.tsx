@@ -7,7 +7,7 @@ import { fullDate, type Place } from '../boards/boardShared';
 interface Logistics { call_time: string | null; soundcheck_time: string | null; doors_time: string | null; stage_time: string | null; parking: string | null }
 interface Hours { call_time: string | null; soundcheck_time: string | null; doors_time: string | null; stage_time: string | null }
 interface Override {
-  public_title: string | null; ticket_url: string | null; hidden: boolean;
+  public_title: string | null; ticket_url: string | null; hidden: boolean; not_show: boolean;
   call_time: string | null; soundcheck_time: string | null; doors_time: string | null; stage_time: string | null;
   parking: string | null; notes: string | null;
   region: string | null;
@@ -18,7 +18,7 @@ interface Item {
   name: string; auto_title: string; title: string; place: Place | null; ticket_url: string | null;
   auto_region: string | null; region: string | null;
   auto_act: string | null; act: string | null;
-  is_private: boolean; is_option: boolean; hidden: boolean; on_public: boolean; off_reason: string | null;
+  is_private: boolean; is_option: boolean; hidden: boolean; not_show: boolean; on_public: boolean; off_reason: string | null;
   override: Override; parsed: Logistics | null;
   /** Before the owner's corrections (calendar start = balance, the club's hours), and in force. */
   auto_hours: Hours; hours: Hours;
@@ -383,6 +383,8 @@ function ItemRow({ item, regions, acts, open, onToggle, onSave }: {
             {!item.is_private && !item.is_option && (
               <Switch label="הסתרה מהלוח הציבורי" checked={item.hidden} onChange={(v) => onSave({ hidden: v })} />
             )}
+            {/* A studio job or a rehearsal that reached the boards: off both, still in the books. */}
+            <Switch label="זו לא הופעה (לא תופיע באף לוח)" checked={item.not_show} onChange={(v) => onSave({ not_show: v })} />
           </div>
         </div>
       )}
