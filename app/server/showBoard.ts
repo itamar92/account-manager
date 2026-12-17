@@ -10,9 +10,10 @@ import { israelDate } from './campaignTasks.js';
 /**
  * Two boards of upcoming shows, each a link that opens without a login.
  *
- *  - The **public board** (`/board/:token`) is for friends and fans: every upcoming show — the
- *    band's and the owner's own calendar gigs — with a tidy name, the place, a map link and the
- *    ticket link. Private events (a wedding, a company evening) never appear on it.
+ *  - The **public board** (`/board/:token`) is for friends and fans: every upcoming show that came
+ *    from the calendar — the band's and the owner's own gigs — with a tidy name, the place, a map
+ *    link and the ticket link. Private events (a wedding, a company evening), rehearsals and work
+ *    typed into «עבודות» by hand (a studio job) never appear on it.
  *  - The **crew board** (`/crew/:token`) is for the band: the band's shows only, private ones
  *    included, with who is playing in which role, the sound company, when to arrive, when the
  *    sound check starts, where to park, and the reminders the venue calls for («זאפה» → bring the
@@ -96,9 +97,8 @@ export interface BoardSettings {
   /** Retired: the public board used to pick works by calendar rule. Read only to carry it over. */
   personal_rules: string[] | null;
   /**
-   * Clients whose works stay off the public board. Every work has a client — the calendar's and
-   * the ones typed into «עבודות» by hand alike — so this is the one switch that covers them all.
-   * Opt-out: a work shows unless its client is listed here.
+   * Clients whose calendar works stay off the public board (works typed by hand never reach it).
+   * Opt-out: a calendar work shows unless its client is listed here.
    */
   excluded_clients: string[];
   reminders: VenueReminder[];
@@ -196,6 +196,15 @@ export function withoutOptionWord(title: string): string {
     .trim();
   return out || title;
 }
+
+/**
+ * A rehearsal or a recording session that reached the books from the calendar: «חזרה», «חזרות»,
+ * «חזרה גנרלית», «הקלטה», «rehearsal». Whole words, with the Hebrew prefixes, so a place called
+ * «חזרות» inside another word does not count. Never on the public board.
+ */
+const NOT_A_SHOW_WORD = /(^|[^\p{L}\p{N}])[הבול]?(חזרה|חזרות|חזרת|הקלטה|הקלטות|rehearsals?|recording)(?![\p{L}\p{N}])/iu;
+
+export const isRehearsal = (...texts: Array<string | null | undefined>) => texts.some((t) => !!t && NOT_A_SHOW_WORD.test(t));
 
 /** Words that say "this is a show" and nothing else, taken off the front of a public name. */
 const LEADING_NOISE = ['הופעה', 'הופעות', 'גיג', 'show', 'gig'];
@@ -561,6 +570,8 @@ export function updateBoardItem(key: string, patch: Record<string, unknown>) {
 // ---------------------------------------------------------------- assembling the boards
 
 const NOT_SHOW_REASON = 'סומן שזו לא הופעה';
+const NOT_FROM_CALENDAR_REASON = 'הוזן ידנית — רק הופעות מהיומן מוצגות';
+const REHEARSAL_REASON = 'חזרה או הקלטה — לא הופעה';
 
 export interface BoardItem {
   key: string;
@@ -642,7 +653,8 @@ export function boardItems(options: { from?: string } = {}): BoardItem[] {
     const auto = publicTitle(s.venue_locked || !s.calendar_summary ? s.venue : s.calendar_summary);
     const isPrivate = !!s.is_private;
     const option = isOption(s.calendar_summary, s.venue);
-    const offReason = o.not_show ? NOT_SHOW_REASON : option ? 'אופציה — עוד לא נסגר' : isPrivate ? 'אירוע פרטי'
+    const offReason = o.not_show ? NOT_SHOW_REASON : isRehearsal(s.calendar_summary, s.venue) ? REHEARSAL_REASON
+      : option ? 'אופציה — עוד לא נסגר' : isPrivate ? 'אירוע פרטי'
       : o.hidden ? 'הוסתר ידנית'
         : !settings.include_band ? `הופעות ${bandName} לא מוצגות` : null;
     const parsed = parseLogistics(s.calendar_description);
@@ -663,9 +675,10 @@ export function boardItems(options: { from?: string } = {}): BoardItem[] {
   // A work synced before the rule was recorded on it is still that client's rule's work.
   const ruleByClient = new Map(personalRules.filter((r) => r.client_name).map((r) => [r.client_name!.trim(), r]));
   const excluded = new Set(settings.excluded_clients);
-  // Every work, not only the calendar's: a show typed into «עבודות» by hand is a show too.
+  // Every work is listed for the owner, but only the calendar's reach the public board: a job typed
+  // into «עבודות» by hand (a studio session, an arrangement) is work, not a show.
   const works = db.prepare(
-    `SELECT w.id, w.description, w.date, w.location, w.start_time, w.calendar_rule_id, w.calendar_private,
+    `SELECT w.id, w.description, w.date, w.location, w.start_time, w.calendar_rule_id, w.calendar_private, w.calendar_event_id,
             w.calendar_summary, w.description_locked, w.client_id, c.name AS client_name
        FROM works w LEFT JOIN clients c ON c.id = w.client_id
       WHERE w.date >= ? ORDER BY w.date, w.start_time`
@@ -680,7 +693,9 @@ export function boardItems(options: { from?: string } = {}): BoardItem[] {
     const isPrivate = !!w.calendar_private || looksPrivate(w.description);
     const option = isOption(w.calendar_summary, w.description);
     const clientOff = excluded.has(w.client_id);
-    const offReason = o.not_show ? NOT_SHOW_REASON : option ? 'אופציה — עוד לא נסגר' : isPrivate ? 'אירוע פרטי'
+    const offReason = o.not_show ? NOT_SHOW_REASON : !w.calendar_event_id ? NOT_FROM_CALENDAR_REASON
+      : isRehearsal(w.calendar_summary, w.description) ? REHEARSAL_REASON
+      : option ? 'אופציה — עוד לא נסגר' : isPrivate ? 'אירוע פרטי'
       : o.hidden ? 'הוסתר ידנית'
         : clientOff ? `${w.client_name || 'הלקוח'} לא מוצג בלוח` : null;
     items.push({
@@ -698,14 +713,15 @@ export function boardItems(options: { from?: string } = {}): BoardItem[] {
 
   items.sort((a, b) => a.date.localeCompare(b.date) || (a.time ?? '99').localeCompare(b.time ?? '99'));
   // The same night can reach the books twice — drawn from the calendar and posted again by an
-  // automation through the API. One date, one name: listed once, the calendar's copy kept.
-  const seen = new Set<string>();
-  return items.filter((item) => {
-    const id = `${item.date}|${item.auto_title.replace(/\s+/g, ' ').trim().toLowerCase()}`;
-    if (seen.has(id)) return false;
-    seen.add(id);
-    return true;
-  });
+  // automation through the API. One date, one name: listed once, and the copy that may go on the
+  // public board (the calendar's) is the one kept, so a hand-typed twin never hides it.
+  const night = (item: BoardItem) => `${item.date}|${item.auto_title.replace(/\s+/g, ' ').trim().toLowerCase()}`;
+  const keep = new Map<string, BoardItem>();
+  for (const item of items) {
+    const kept = keep.get(night(item));
+    if (!kept || (item.on_public && !kept.on_public)) keep.set(night(item), item);
+  }
+  return items.filter((item) => keep.get(night(item)) === item);
 }
 
 /**
@@ -808,10 +824,10 @@ export function boardAdmin() {
     settings: boardSettings(),
     band_name: getBandName(),
     regions: REGIONS,
-    // The clients that have upcoming works: a switch each for the public board.
+    // The clients that have upcoming calendar works: a switch each for the public board.
     clients: db.prepare(
       `SELECT c.id, c.name, COUNT(*) AS upcoming FROM works w JOIN clients c ON c.id = w.client_id
-        WHERE w.date >= ? GROUP BY c.id ORDER BY upcoming DESC, c.name`
+        WHERE w.date >= ? AND w.calendar_event_id IS NOT NULL GROUP BY c.id ORDER BY upcoming DESC, c.name`
     ).all(israelDate()) as Array<{ id: string; name: string; upcoming: number }>,
     items: boardItems(),
   };
