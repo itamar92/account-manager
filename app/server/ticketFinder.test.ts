@@ -305,7 +305,12 @@ test('a calendar source keeps only the gigs on the calendar, and lets go of one 
   const source = t.createSource({ name: 'הכוכבים', url: 'https://other-band.example/', match_to: 'calendar' }) as any;
   assert.equal(source.all_shows, 1);
   const site = serve({ 'https://other-band.example/': BAND_SITE });
-  const mine = () => (t.calendarLinks() as any[]).filter((l) => l.source_id === source.id);
+  // Read the table itself: calendarLinks() drops dates already past by the real clock, and these
+  // fixtures are dated against TODAY, so going through it would break once December 2026 passes.
+  const mine = () => db.prepare(
+    `SELECT * FROM band_event_ticket_links WHERE source_id = ? AND calendar_event_id IS NOT NULL AND event_id IS NULL
+       AND status != 'rejected' ORDER BY event_date, event_time`
+  ).all(source.id) as any[];
 
   let calendar = [gig('cal-1', '2026-12-17', 'הכוכבים - בת ים')];
   const runIt = () => t.runTicketSearch({ sourceId: source.id, fetcher: site, loadGigs: async () => calendar, today: TODAY });

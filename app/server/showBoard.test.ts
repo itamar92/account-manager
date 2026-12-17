@@ -150,31 +150,51 @@ test('«אופציה» in the name is an unsigned hold: on the band board, off t
   assert.equal(crew.title, 'גריי מודיעין');
 });
 
-test('works typed by hand are on the public board, unless their client is switched off', () => {
+test('only calendar works reach the public board, unless their client is switched off', () => {
   const client = uuid();
   db.prepare("INSERT INTO clients (id, name) VALUES (?, 'לקוח הופעות')").run(client);
   const handTyped = uuid();
-  db.prepare("INSERT INTO works (id, client_id, date, description, amount) VALUES (?, ?, '2099-08-01', 'קרניבנד אלטון ג''ון בפתח תקווה', 0)").run(handTyped, client);
+  db.prepare("INSERT INTO works (id, client_id, date, description, amount) VALUES (?, ?, '2099-08-01', 'הכנת אינטרו מופע אבבא', 0)").run(handTyped, client);
   const calendarNoRule = uuid();
   db.prepare("INSERT INTO works (id, client_id, date, description, amount, calendar_event_id) VALUES (?, ?, '2099-08-02', 'קרניבנד לאונרד כהן', 0, 'cal-x')").run(calendarNoRule, client);
   board.updateBoardSettings({ personal_rules: ['some-other-rule'] }); // the retired setting no longer hides anything
   const token = board.setBoardEnabled('public', true);
   const titles = () => board.publicBoard(token).shows.map((s) => s.title);
-  assert.ok(titles().includes("קרניבנד אלטון ג'ון בפתח תקווה"));
+  // A studio job typed into «עבודות» is work, not a show: listed for the owner, never for fans.
+  assert.ok(!titles().includes('הכנת אינטרו מופע אבבא'));
+  const item = board.boardItems().find((i) => i.key === `work:${handTyped}`);
+  assert.equal(item?.on_public, false);
+  assert.match(item?.off_reason ?? '', /ידנית/);
   assert.ok(titles().includes('קרניבנד לאונרד כהן'));
   board.updateBoardSettings({ excluded_clients: [client] });
   assert.ok(!titles().includes('קרניבנד לאונרד כהן'));
   board.updateBoardSettings({ excluded_clients: [] });
 });
 
+test('rehearsals from the calendar stay off the public board', () => {
+  const client = uuid();
+  db.prepare("INSERT INTO clients (id, name) VALUES (?, 'לקוח חזרות')").run(client);
+  db.prepare("INSERT INTO works (id, client_id, date, description, amount, calendar_event_id, calendar_summary) VALUES (?, ?, '2099-08-05', 'חזרה קרניבנד', 0, 'cal-r1', 'חזרה קרניבנד')").run(uuid(), client);
+  db.prepare("INSERT INTO works (id, client_id, date, description, amount, calendar_event_id, calendar_summary) VALUES (?, ?, '2099-08-06', 'Coldplay rehearsal', 0, 'cal-r2', 'Coldplay rehearsal')").run(uuid(), client);
+  addShow({ venue: 'אולם חזרות', calendar_summary: 'חזרה גנרלית', calendar_event_id: 'cal-r3', date: '2099-08-07' });
+  addShow({ venue: 'זאפה הרצליה', calendar_summary: 'הופעה זאפה הרצליה', calendar_event_id: 'cal-r4', date: '2099-08-08' });
+  const token = board.setBoardEnabled('public', true);
+  const dates = board.publicBoard(token).shows.map((s) => s.date).filter((d) => d.startsWith('2099-08-0'));
+  assert.ok(!dates.includes('2099-08-05') && !dates.includes('2099-08-06') && !dates.includes('2099-08-07'));
+  assert.ok(dates.includes('2099-08-08'));
+  assert.equal(board.isRehearsal('קרניבנד בהיכל התרבות'), false);
+});
+
 test('works from any source are listed, and the same night twice is listed once', () => {
   const client = uuid();
   db.prepare("INSERT INTO clients (id, name) VALUES (?, 'לקוח אוטומציה')").run(client);
-  db.prepare("INSERT INTO works (id, client_id, date, description, amount, source, calendar_event_id) VALUES (?, ?, '2099-09-01', 'קרניבנד במכון ויצמן', 0, 'calendar', 'cal-y')").run(uuid(), client);
   db.prepare("INSERT INTO works (id, client_id, date, description, amount, source) VALUES (?, ?, '2099-09-01', 'קרניבנד במכון ויצמן', 0, 'n8n')").run(uuid(), client);
+  db.prepare("INSERT INTO works (id, client_id, date, description, amount, source, calendar_event_id) VALUES (?, ?, '2099-09-01', 'קרניבנד במכון ויצמן', 0, 'calendar', 'cal-y')").run(uuid(), client);
   db.prepare("INSERT INTO works (id, client_id, date, description, amount, source) VALUES (?, ?, '2099-09-02', 'קרניבנד בבית העם', 0, 'n8n')").run(uuid(), client);
-  const days = board.boardItems().filter((i) => i.date.startsWith('2099-09')).map((i) => i.date);
-  assert.deepEqual(days, ['2099-09-01', '2099-09-02']);
+  const days = board.boardItems().filter((i) => i.date.startsWith('2099-09'));
+  assert.deepEqual(days.map((i) => i.date), ['2099-09-01', '2099-09-02']);
+  // The calendar's copy is the one kept, so the night still reaches the public board.
+  assert.equal(days[0].on_public, true);
 });
 
 test('the calendar start is the balance; the club sets doors and stage; a private event keeps its own', () => {
@@ -227,7 +247,7 @@ test('venue hours are the owner\'s to edit, and a work at the club gets them too
 
   const client = uuid();
   db.prepare("INSERT INTO clients (id, name) VALUES (?, 'לקוח שעות')").run(client);
-  db.prepare("INSERT INTO works (id, client_id, date, description, amount, start_time) VALUES (?, ?, '2099-11-01', 'קרניבנד בבארבי', 0, '18:00')").run(uuid(), client);
+  db.prepare("INSERT INTO works (id, client_id, date, description, amount, start_time, calendar_event_id) VALUES (?, ?, '2099-11-01', 'קרניבנד בבארבי', 0, '18:00', 'cal-h')").run(uuid(), client);
   const pub = board.publicBoard(board.setBoardEnabled('public', true)).shows;
   assert.equal(pub.find((s) => s.date === '2099-11-01')?.doors_time, '20:30');
   board.updateBoardSettings({ venue_hours: defaults });
