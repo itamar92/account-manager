@@ -618,8 +618,23 @@ and renaming it there is what sets the lock.
 matched on date + name (compared ignoring case and spacing), so connecting the calendar to
 a table you had been keeping by hand links the rows instead of doubling them.
 
-A cancelled calendar event is removed only while its row holds no money of your own — an
-untouched 0, or exactly the fixed price the sync itself wrote.
+**A show cancelled in the calendar leaves the site.** The sync asks Google for deleted events
+too (`showDeleted`), and matches them by event id alone, because Google often returns a
+deleted event with nothing but its id. Google also stops listing deleted events after a while.
+So on a full sync, every row still linked to an event in the window that the calendar no longer
+lists is looked up by id (`events.get`). If it's cancelled or not found on every calendar its
+kind of rule reads, the event is gone. If it's live (moved outside the window, say), the row is
+updated instead. If Google gives any other answer, nothing is decided until the next sync.
+
+What happens to the row then:
+
+- **Holds no money of your own** (an untouched 0, or exactly the fixed price the sync itself
+  wrote; for a band show, nothing entered at all): it is removed.
+- **Anything else** (a price typed by hand, an invoiced work, a show with figures in it): it is
+  kept and marked `calendar_cancelled_at`. That takes it off the public board and the crew
+  board, out of «לא חויב», «עתידי» and the month-end reminder, and shows it with a «בוטל ביומן»
+  badge (and a «בוטל ביומן» filter on the works page) for you to settle: a cancellation fee, a
+  credit note, or deleting it. If the event comes back in the calendar, the mark is cleared.
 
 **Preview before you trust it.** `POST /api/calendar-rules/:id/preview` (the
 **תצוגה מקדימה** button) is a dry run that writes nothing and lists every event in the

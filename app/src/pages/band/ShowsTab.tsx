@@ -277,7 +277,17 @@ function ShowCard({ show, onOpen }: { show: any; onOpen: () => void }) {
       </div>
 
       <div className="flex-1 min-w-[9rem]">
-        <div className="text-base font-semibold truncate">{show.venue}</div>
+        <div className="text-base font-semibold truncate">
+          {show.venue}
+          {show.calendar_cancelled_at && (
+            <span
+              className="mr-2 rounded-full px-2 py-0.5 text-xs font-semibold bg-neg-soft text-neg-ink align-middle"
+              title="האירוע בוטל ביומן. ההופעה נשארה כי הוזנו בה סכומים — היא לא מוצגת בלוחות ההופעות."
+            >
+              בוטל ביומן
+            </span>
+          )}
+        </div>
         <div className="text-[13.5px] text-muted mt-0.5 truncate">
           {missing.length > 0
             ? <span className="text-warn">חסר: {missing.map(roleLabel).join(', ')}</span>

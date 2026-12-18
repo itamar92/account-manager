@@ -92,6 +92,12 @@ export interface ListEventsOptions {
   timeMin?: string; // RFC3339
   timeMax?: string;
   query?: string; // free-text filter applied by Google
+  /**
+   * Also return deleted events, as status 'cancelled'. Without it Google leaves them out
+   * altogether, and a show cancelled in the calendar never reaches the sync. Google keeps them
+   * only for a while, often with nothing but their id — see calendarSync.ts.
+   */
+  includeDeleted?: boolean;
 }
 
 /** Lists events, expanding recurrences into individual instances and following paging. */
@@ -104,6 +110,7 @@ export async function listEvents(opts: ListEventsOptions): Promise<CalendarEvent
     const params = new URLSearchParams({
       singleEvents: 'true',
       orderBy: 'startTime',
+      ...(opts.includeDeleted ? { showDeleted: 'true' } : {}),
       maxResults: '250',
       ...(opts.timeMin ? { timeMin: opts.timeMin } : {}),
       ...(opts.timeMax ? { timeMax: opts.timeMax } : {}),

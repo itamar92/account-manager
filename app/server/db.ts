@@ -1015,6 +1015,12 @@ addColumnIfMissing('works', 'start_time', 'TEXT');
 addColumnIfMissing('works', 'calendar_rule_id', 'TEXT');
 addColumnIfMissing('works', 'calendar_private', 'INTEGER NOT NULL DEFAULT 0');
 addColumnIfMissing('works', 'calendar_summary', 'TEXT');
+// When the calendar event behind a show or a work was cancelled (deleted in Google). A row the
+// sync could not simply remove — it holds money typed in, or it was already invoiced — is kept
+// and marked instead: off both show boards and out of «לא חויב», still in the books for review.
+// Cleared again if the event comes back. See applyCancellation in server/calendarSync.ts.
+addColumnIfMissing('works', 'calendar_cancelled_at', 'TEXT');
+addColumnIfMissing('band_events', 'calendar_cancelled_at', 'TEXT');
 // The region a show is filed under on the public board, when the owner corrects the guess.
 addColumnIfMissing('show_board_items', 'region', 'TEXT');
 // Which act the show is (Disco Train, a tribute…), when the owner corrects the guess.

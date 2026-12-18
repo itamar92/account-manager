@@ -27,7 +27,7 @@ import { depreciationSchedule } from './fixedAssets.js';
 import { getBusinessDetails } from './business.js';
 import { ensureExpenseRow, eventLabel, expenseRowForEvent, EXPENSE_FIELDS, FUND_TRANSFERRED, getEvent } from './band.js';
 import { lastReport } from './campaignAdvisor.js';
-import { boardItems, updateBoardItem } from './showBoard.js';
+import { boardItems, onCrewBoard, updateBoardItem } from './showBoard.js';
 import { allCategories } from './expenseCategories.js';
 
 /** JSON Schema, written by hand — the shapes are small and the agent reads them as documentation. */
@@ -172,9 +172,11 @@ export const MCP_TOOLS: McpTool[] = [
     description:
       'Billable jobs (עבודות) — the atomic unit of business income, before invoicing. Statuses ' +
       'run unpaid → invoiced → paid. "unpaid" is jobs whose date has arrived and that still need ' +
-      'billing; "upcoming" is unbilled jobs still in the future. Use to see what work has not been billed yet.',
+      'billing; "upcoming" is unbilled jobs still in the future; "cancelled" is jobs whose calendar event was ' +
+      'cancelled (calendar_cancelled_at set) but that were kept because they hold a typed price or an invoice — ' +
+      'they are not counted as unbilled. Use to see what work has not been billed yet.',
     inputSchema: rangeSchema({
-      status: { type: 'string', enum: ['unpaid', 'upcoming', 'invoiced', 'paid'], description: 'Narrow to one status.' },
+      status: { type: 'string', enum: ['unpaid', 'upcoming', 'invoiced', 'paid', 'cancelled'], description: 'Narrow to one status.' },
       client_id: { type: 'string', description: 'Narrow to one client, by id from list_clients.' },
     }),
     handler: (args) =>
@@ -275,7 +277,9 @@ export const MCP_TOOLS: McpTool[] = [
       'The band\'s live shows: venue, date, tickets sold, fee, computed expenses and profit, ' +
       'payment status, and how the profit divides between the four members. The core table of ' +
       'the band\'s books. is_private = 1 marks a private booking (wedding, company event): it sells no ' +
-      'tickets and runs no campaign, so leave it out of ticket and ad-spend analysis.',
+      'tickets and runs no campaign, so leave it out of ticket and ad-spend analysis. ' +
+      'calendar_cancelled_at set means the show\'s calendar event was cancelled; it stays in the books ' +
+      'only because money was entered against it.',
     inputSchema: rangeSchema(),
     handler: (args) => {
       const r = range(args);
@@ -361,9 +365,10 @@ export const MCP_TOOLS: McpTool[] = [
         place: item.place,
         act: item.act,
         on_public_board: item.on_public,
-        on_crew_board: item.source === 'band' && !item.not_show,
+        on_crew_board: onCrewBoard(item),
         off_public_reason: item.off_reason,
         not_show: item.not_show,
+        cancelled: item.cancelled,
         is_private: item.is_private,
         is_option: item.is_option,
       })));
@@ -393,7 +398,7 @@ export const MCP_TOOLS: McpTool[] = [
       if (!item) return { key, not_show: args.not_show, note: 'saved; the entry is outside the boards\' date range' };
       return {
         key: item.key, date: item.date, name: item.name, not_show: item.not_show,
-        on_public_board: item.on_public, on_crew_board: item.source === 'band' && !item.not_show,
+        on_public_board: item.on_public, on_crew_board: onCrewBoard(item),
       };
     },
   },

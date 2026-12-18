@@ -51,6 +51,9 @@ export function syncSummary(which: SyncService, r: any): string {
       (r.warning ? `\n⚠ ${r.warning}` : '');
   }
   return `יומן: ${r.matched} תואמים · ${r.created} חדשים · ${r.updated} עודכנו · ${r.linked} שויכו` +
+    (r.removed ? ` · ${r.removed} בוטלו והוסרו` : '') +
+    // Cancelled in the calendar but kept, because money was entered against them.
+    (r.cancelled ? ` · ${r.cancelled} בוטלו ביומן (נשמרו לבדיקה — יש בהם סכומים)` : '') +
     (r.rules ?? []).map((x: any) => `\n· ${x.ruleName}: ${x.matched} תואמים${x.error ? ` — שגיאה: ${x.error}` : ''}`).join('');
 }
 

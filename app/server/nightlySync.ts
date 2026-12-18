@@ -111,7 +111,7 @@ export const JOBS: Job[] = [
       const r = await syncCalendar();
       const failed = r.rules.filter((rule) => rule.error);
       if (failed.length) throw new Error(failed.map((rule) => `${rule.ruleName}: ${rule.error}`).join(' · '));
-      return `${r.created} חדשים · ${r.updated} עודכנו · ${r.removed} הוסרו`;
+      return `${r.created} חדשים · ${r.updated} עודכנו · ${r.removed} הוסרו · ${r.cancelled} בוטלו ביומן`;
     },
   },
   {

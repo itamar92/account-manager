@@ -38,7 +38,17 @@ export function workToday(now = new Date()): string {
  */
 export const chargeableWorkSql = (alias = '') => {
   const col = alias ? `${alias}.` : '';
-  return `(${col}status = 'unpaid' AND ${col}date <= ?)`;
+  return `(${col}status = 'unpaid' AND ${col}calendar_cancelled_at IS NULL AND ${col}date <= ?)`;
+};
+
+/**
+ * An unbilled work whose date is still ahead, as SQL. A work whose calendar event was cancelled is
+ * neither this nor chargeable: there is nothing to bill for a show that did not happen.
+ * Binds one parameter: today.
+ */
+export const upcomingWorkSql = (alias = '') => {
+  const col = alias ? `${alias}.` : '';
+  return `(${col}status = 'unpaid' AND ${col}calendar_cancelled_at IS NULL AND ${col}date > ?)`;
 };
 
 /**
@@ -92,9 +102,12 @@ export function listClients() {
   return db
     .prepare(
       `SELECT c.*,
-         (SELECT COALESCE(SUM(total),0) FROM works w WHERE w.client_id = c.id AND w.status = 'unpaid' AND w.date <= @today) AS unpaid_total,
-         (SELECT COUNT(*) FROM works w WHERE w.client_id = c.id AND w.status = 'unpaid' AND w.date <= @today) AS unpaid_count,
-         (SELECT COUNT(*) FROM works w WHERE w.client_id = c.id AND w.status = 'unpaid' AND w.date > @today) AS upcoming_count,
+         (SELECT COALESCE(SUM(total),0) FROM works w WHERE w.client_id = c.id AND w.status = 'unpaid'
+            AND w.calendar_cancelled_at IS NULL AND w.date <= @today) AS unpaid_total,
+         (SELECT COUNT(*) FROM works w WHERE w.client_id = c.id AND w.status = 'unpaid'
+            AND w.calendar_cancelled_at IS NULL AND w.date <= @today) AS unpaid_count,
+         (SELECT COUNT(*) FROM works w WHERE w.client_id = c.id AND w.status = 'unpaid'
+            AND w.calendar_cancelled_at IS NULL AND w.date > @today) AS upcoming_count,
          (SELECT COALESCE(SUM(${outstandingSql('i')}),0) FROM invoices i WHERE i.client_id = c.id
             AND i.doc_type IN (${RECEIVABLE_DOC_TYPES_SQL})) AS open_invoices_total,
          (SELECT COALESCE(SUM(subtotal),0) FROM invoices i WHERE i.client_id = c.id
@@ -114,13 +127,14 @@ export function listWorks(
   // `upcoming` is derived, never stored: an unbilled job whose date is still ahead. It turns
   // into a plain «לא חויב» on its own the day it happens.
   let sql = `SELECT w.*, c.name AS client_name, i.number AS invoice_number,
-               CASE WHEN w.status = 'unpaid' AND w.date > ? THEN 1 ELSE 0 END AS upcoming
+               CASE WHEN ${upcomingWorkSql('w')} THEN 1 ELSE 0 END AS upcoming
              FROM works w JOIN clients c ON c.id = w.client_id
              LEFT JOIN invoices i ON i.id = w.invoice_id WHERE 1=1`;
   const params: any[] = [today];
   // «לא חויב» means "needs billing now", so it leaves out what has not happened yet.
   if (filters.status === 'unpaid') { sql += ` AND ${chargeableWorkSql('w')}`; params.push(today); }
-  else if (filters.status === 'upcoming') { sql += " AND w.status = 'unpaid' AND w.date > ?"; params.push(today); }
+  else if (filters.status === 'upcoming') { sql += ` AND ${upcomingWorkSql('w')}`; params.push(today); }
+  else if (filters.status === 'cancelled') sql += ' AND w.calendar_cancelled_at IS NOT NULL';
   else if (filters.status) { sql += ' AND w.status = ?'; params.push(filters.status); }
   if (filters.client_id) { sql += ' AND w.client_id = ?'; params.push(filters.client_id); }
   if (filters.from) { sql += ' AND w.date >= ?'; params.push(filters.from); }
