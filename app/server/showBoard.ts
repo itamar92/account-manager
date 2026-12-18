@@ -572,6 +572,8 @@ export function updateBoardItem(key: string, patch: Record<string, unknown>) {
 const NOT_SHOW_REASON = 'סומן שזו לא הופעה';
 const NOT_FROM_CALENDAR_REASON = 'הוזן ידנית — רק הופעות מהיומן מוצגות';
 const REHEARSAL_REASON = 'חזרה או הקלטה — לא הופעה';
+/** The calendar event behind it was cancelled; the row stayed only because it holds money. */
+const CANCELLED_REASON = 'בוטל ביומן';
 
 export interface BoardItem {
   key: string;
@@ -599,6 +601,8 @@ export interface BoardItem {
   hidden: boolean;
   /** Marked as not a show: off both boards (see BoardItemOverride.not_show). */
   not_show: boolean;
+  /** Its calendar event was cancelled (calendar_cancelled_at): off both boards, whatever else is set. */
+  cancelled: boolean;
   /** Whether it appears on the public board, all things considered. */
   on_public: boolean;
   /** Why not, when it does not. */
@@ -643,7 +647,8 @@ export function boardItems(options: { from?: string } = {}): BoardItem[] {
   const finder = actFinder(settings.acts);
 
   const shows = db.prepare(
-    `SELECT id, venue, date, location, ticket_url, is_private, venue_locked, start_time, calendar_summary, calendar_description
+    `SELECT id, venue, date, location, ticket_url, is_private, venue_locked, start_time, calendar_summary, calendar_description,
+            calendar_cancelled_at
        FROM band_events WHERE date >= ? ORDER BY date, start_time`
   ).all(from) as any[];
   for (const s of shows) {
@@ -653,7 +658,9 @@ export function boardItems(options: { from?: string } = {}): BoardItem[] {
     const auto = publicTitle(s.venue_locked || !s.calendar_summary ? s.venue : s.calendar_summary);
     const isPrivate = !!s.is_private;
     const option = isOption(s.calendar_summary, s.venue);
-    const offReason = o.not_show ? NOT_SHOW_REASON : isRehearsal(s.calendar_summary, s.venue) ? REHEARSAL_REASON
+    const cancelled = !!s.calendar_cancelled_at;
+    const offReason = cancelled ? CANCELLED_REASON : o.not_show ? NOT_SHOW_REASON
+      : isRehearsal(s.calendar_summary, s.venue) ? REHEARSAL_REASON
       : option ? 'אופציה — עוד לא נסגר' : isPrivate ? 'אירוע פרטי'
       : o.hidden ? 'הוסתר ידנית'
         : !settings.include_band ? `הופעות ${bandName} לא מוצגות` : null;
@@ -665,7 +672,8 @@ export function boardItems(options: { from?: string } = {}): BoardItem[] {
       place: splitLocation(s.location), ticket_url: s.ticket_url ?? null,
       ...regionOf(o, s.location, auto, s.venue),
       ...actOf(o, finder, bandName, s.calendar_summary, s.venue),
-      is_private: isPrivate, is_option: option, hidden: o.hidden, not_show: o.not_show, on_public: !offReason, off_reason: offReason,
+      is_private: isPrivate, is_option: option, hidden: o.hidden, not_show: o.not_show, cancelled,
+      on_public: !offReason, off_reason: offReason,
       override: o, parsed, ...hoursOf(o, autoHours(s.start_time, parsed, venueHours, isPrivate)),
     });
   }
@@ -679,7 +687,7 @@ export function boardItems(options: { from?: string } = {}): BoardItem[] {
   // into «עבודות» by hand (a studio session, an arrangement) is work, not a show.
   const works = db.prepare(
     `SELECT w.id, w.description, w.date, w.location, w.start_time, w.calendar_rule_id, w.calendar_private, w.calendar_event_id,
-            w.calendar_summary, w.description_locked, w.client_id, c.name AS client_name
+            w.calendar_summary, w.description_locked, w.client_id, w.calendar_cancelled_at, c.name AS client_name
        FROM works w LEFT JOIN clients c ON c.id = w.client_id
       WHERE w.date >= ? ORDER BY w.date, w.start_time`
   ).all(from) as any[];
@@ -693,7 +701,9 @@ export function boardItems(options: { from?: string } = {}): BoardItem[] {
     const isPrivate = !!w.calendar_private || looksPrivate(w.description);
     const option = isOption(w.calendar_summary, w.description);
     const clientOff = excluded.has(w.client_id);
-    const offReason = o.not_show ? NOT_SHOW_REASON : !w.calendar_event_id ? NOT_FROM_CALENDAR_REASON
+    const cancelled = !!w.calendar_cancelled_at;
+    const offReason = cancelled ? CANCELLED_REASON : o.not_show ? NOT_SHOW_REASON
+      : !w.calendar_event_id ? NOT_FROM_CALENDAR_REASON
       : isRehearsal(w.calendar_summary, w.description) ? REHEARSAL_REASON
       : option ? 'אופציה — עוד לא נסגר' : isPrivate ? 'אירוע פרטי'
       : o.hidden ? 'הוסתר ידנית'
@@ -704,7 +714,8 @@ export function boardItems(options: { from?: string } = {}): BoardItem[] {
       place: splitLocation(w.location), ticket_url: o.ticket_url,
       ...regionOf(o, w.location, auto, w.description),
       ...actOf(o, finder, rule?.name ?? null, w.calendar_summary, w.description),
-      is_private: isPrivate, is_option: option, hidden: o.hidden, not_show: o.not_show, on_public: !offReason, off_reason: offReason,
+      is_private: isPrivate, is_option: option, hidden: o.hidden, not_show: o.not_show, cancelled,
+      on_public: !offReason, off_reason: offReason,
       override: o, parsed: null,
       ...hoursOf(o, autoHours(w.start_time, null,
         venueHoursFor(settings.venue_hours, w.description, w.calendar_summary, w.location), isPrivate)),
@@ -776,6 +787,9 @@ function staff(eventId: string) {
   return out;
 }
 
+/** Whether an entry is on the band's own board: a band show not marked as a non-show nor cancelled. */
+export const onCrewBoard = (item: BoardItem) => item.source === 'band' && !item.not_show && !item.cancelled;
+
 /** What the band's link answers: the band's shows, private ones too, with the night's logistics. */
 export function crewBoard(token: string) {
   if (!sameToken(token, boardToken('crew'))) throw new BoardError('הקישור הזה כבר לא פעיל', 404);
@@ -785,7 +799,7 @@ export function crewBoard(token: string) {
   // «כל ההופעות» on the band's board reaches back to the start of last year's same month, so the
   // band can look up who played a show they already did; «קרובות» starts at today.
   const from = `${Number(today.slice(0, 4)) - 1}${today.slice(4, 8)}01`;
-  const shows = boardItems({ from }).filter((item) => item.source === 'band' && !item.not_show).map((item) => {
+  const shows = boardItems({ from }).filter(onCrewBoard).map((item) => {
     const id = item.key.split(':')[1];
     const row = db.prepare('SELECT * FROM band_events WHERE id = ?').get(id) as any;
     const crew = staff(id);
@@ -827,7 +841,8 @@ export function boardAdmin() {
     // The clients that have upcoming calendar works: a switch each for the public board.
     clients: db.prepare(
       `SELECT c.id, c.name, COUNT(*) AS upcoming FROM works w JOIN clients c ON c.id = w.client_id
-        WHERE w.date >= ? AND w.calendar_event_id IS NOT NULL GROUP BY c.id ORDER BY upcoming DESC, c.name`
+        WHERE w.date >= ? AND w.calendar_event_id IS NOT NULL AND w.calendar_cancelled_at IS NULL
+        GROUP BY c.id ORDER BY upcoming DESC, c.name`
     ).all(israelDate()) as Array<{ id: string; name: string; upcoming: number }>,
     items: boardItems(),
   };

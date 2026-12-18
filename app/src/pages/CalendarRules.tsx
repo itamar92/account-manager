@@ -122,7 +122,7 @@ export function CalendarRules({ onChange, onError }: {
       const d = await post('/integrations/calendar/sync', { rule_id: rule.id });
       const r = d.result.rules?.[0];
       onError(r
-        ? `«${r.ruleName}»: ${r.matched} תואמים · ${r.created} חדשים · ${r.updated} עודכנו · ${r.removed} הוסרו · ${r.skipped} דולגו`
+        ? `«${r.ruleName}»: ${r.matched} תואמים · ${r.created} חדשים · ${r.updated} עודכנו · ${r.removed} הוסרו · ${r.cancelled ?? 0} סומנו כמבוטלים · ${r.skipped} דולגו`
         : 'הכלל מכובה');
       refresh();
     } catch (e: any) { onError(e.message); }

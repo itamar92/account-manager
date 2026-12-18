@@ -324,7 +324,7 @@ function monthEnd(today: string): Alert[] {
   const rows = db.prepare(
     `SELECT c.name AS client, COUNT(*) AS count, COALESCE(SUM(w.total), 0) AS total
        FROM works w JOIN clients c ON c.id = w.client_id
-      WHERE w.status = 'unpaid' AND w.date <= ?
+      WHERE w.status = 'unpaid' AND w.calendar_cancelled_at IS NULL AND w.date <= ?
       GROUP BY c.id ORDER BY total DESC`
   ).all(today) as Array<{ client: string; count: number; total: number }>;
   if (!rows.length) return [];

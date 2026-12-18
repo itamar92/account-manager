@@ -1,5 +1,7 @@
 import { db, uuid, getVatPercent, setSetting, getSetting } from './db.js';
-import { eventDate, eventStartTime, isCalendarConfigured, listEvents, type CalendarEvent } from './calendarClient.js';
+import {
+  CalendarError, eventDate, eventStartTime, getEventById, isCalendarConfigured, listEvents, type CalendarEvent,
+} from './calendarClient.js';
 import {
   cleanTitle, evaluate, listRules, overrideMap, type CalendarRule, type EventOverride, type MatchVerdict,
 } from './calendarRules.js';
@@ -29,6 +31,8 @@ export interface RuleSyncResult {
   updated: number;
   linked: number;
   removed: number;
+  /** Rows whose event was cancelled but which hold money, so they were marked rather than removed. */
+  cancelled: number;
   skipped: number;
   error?: string;
 }
@@ -39,7 +43,21 @@ export interface CalendarSyncResult {
   updated: number;
   linked: number;
   removed: number;
+  cancelled: number;
   matched: number;
+  /** Rows whose event no longer came back from the calendar and was confirmed gone by id. */
+  vanished: VanishedResult;
+}
+
+export interface VanishedResult {
+  /** Rows linked to an event in the window that the calendar no longer listed. */
+  checked: number;
+  removed: number;
+  cancelled: number;
+  /** Still there after all (moved out of the window, or to another calendar of a rule): left alone. */
+  alive: number;
+  /** Not checked: a calendar failed, or Google could not be asked. Tried again next sync. */
+  skipped: number;
 }
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -65,13 +83,15 @@ async function fetchCalendars(
   const byCalendar = new Map<string, CalendarEvent[] | Error>();
   for (const calendarId of new Set(rules.map((r) => r.calendar_id))) {
     try {
-      byCalendar.set(calendarId, await listEvents({ calendarId, timeMin, timeMax }));
+      byCalendar.set(calendarId, await listEvents({ calendarId, timeMin, timeMax, includeDeleted: true }));
     } catch (err) {
       byCalendar.set(calendarId, err as Error);
     }
   }
   return byCalendar;
 }
+
+const nowIso = () => new Date().toISOString();
 
 /**
  * True when nobody has entered money against this band event yet. Its expense row is created
@@ -151,7 +171,7 @@ function applyBandEvent(event: CalendarEvent, date: string, title: string, tally
   if (existing) {
     db.prepare(
       `UPDATE band_events SET venue = ?, date = ?, location = ?, calendar_private = ?, start_time = ?,
-         calendar_description = ?, calendar_summary = ? WHERE id = ?`
+         calendar_description = ?, calendar_summary = ?, calendar_cancelled_at = NULL WHERE id = ?`
     ).run(existing.venue_locked ? existing.venue : title, date, location, calendarPrivate, startTime, description, summary, existing.id);
     refreshPrivate(existing.id);
     const updated = getEvent(existing.id);
@@ -227,7 +247,8 @@ function applyPersonalWork(
   // What the public show board needs, kept up to date even on a work that is already billed: none
   // of it is bookkeeping. See server/showBoard.ts.
   const boardFields = (workId: string) => db.prepare(
-    'UPDATE works SET start_time = ?, calendar_rule_id = ?, calendar_private = ?, calendar_summary = ? WHERE id = ?'
+    `UPDATE works SET start_time = ?, calendar_rule_id = ?, calendar_private = ?, calendar_summary = ?,
+       calendar_cancelled_at = NULL WHERE id = ?`
   ).run(
     eventStartTime(event), rule.id, looksPrivate(event.summary, event.description) ? 1 : 0,
     event.summary?.trim() || null, workId
@@ -303,21 +324,42 @@ export function isSyncPriced(work: any): boolean {
   return rules.some((r) => round2(Number(r.fixed_amount) || 0) === amount);
 }
 
-/** Removes a row for a cancelled event, but only while it holds no money of your own. */
-function applyCancellation(event: CalendarEvent, rule: CalendarRule, tally: RuleSyncResult) {
-  if (rule.target === 'band') {
-    const existing = db.prepare('SELECT * FROM band_events WHERE calendar_event_id = ?').get(event.id) as any;
-    if (existing && bandEventIsEmpty(existing)) {
+/**
+ * What happens to a row whose calendar event was cancelled.
+ *
+ * A row that holds nothing of yours — a band show nobody has entered money against, an unbilled
+ * work still at the sync's own price — is removed, as if it had never been drawn. Anything else
+ * is bookkeeping and is not the sync's to delete: a show with figures typed in, a work priced by
+ * hand or already invoiced. Those are kept and marked `calendar_cancelled_at`, which takes them
+ * off both show boards and out of «לא חויב», and leaves them in the books for you to settle — a
+ * cancellation fee, a credit note, or deleting the row yourself.
+ *
+ * Found by the event's id alone: Google often returns a deleted event with nothing else, so
+ * there is no title or date to run a rule against. The id is unique to the event, and the row
+ * carrying it is the one the sync drew from it.
+ */
+export function applyCancellation(eventId: string, target: CalendarRule['target'], tally: { removed: number; cancelled: number }) {
+  if (target === 'band') {
+    const existing = db.prepare('SELECT * FROM band_events WHERE calendar_event_id = ?').get(eventId) as any;
+    if (!existing) return;
+    if (bandEventIsEmpty(existing)) {
       db.prepare('DELETE FROM band_event_expenses WHERE event_id = ?').run(existing.id);
       db.prepare('DELETE FROM band_events WHERE id = ?').run(existing.id);
       tally.removed++;
+    } else if (!existing.calendar_cancelled_at) {
+      db.prepare('UPDATE band_events SET calendar_cancelled_at = ? WHERE id = ?').run(nowIso(), existing.id);
+      tally.cancelled++;
     }
     return;
   }
-  const work = db.prepare('SELECT * FROM works WHERE calendar_event_id = ?').get(event.id) as any;
-  if (work && work.status === 'unpaid' && isSyncPriced(work)) {
+  const work = db.prepare('SELECT * FROM works WHERE calendar_event_id = ?').get(eventId) as any;
+  if (!work) return;
+  if (work.status === 'unpaid' && isSyncPriced(work)) {
     db.prepare('DELETE FROM works WHERE id = ?').run(work.id);
     tally.removed++;
+  } else if (!work.calendar_cancelled_at) {
+    db.prepare('UPDATE works SET calendar_cancelled_at = ? WHERE id = ?').run(nowIso(), work.id);
+    tally.cancelled++;
   }
 }
 
@@ -369,7 +411,7 @@ export async function pullShowsFromCalendar(
   for (const rule of rules) {
     const tally: RuleSyncResult = {
       ruleId: rule.id, ruleName: rule.name, target: rule.target,
-      fetched: 0, matched: 0, created: 0, updated: 0, linked: 0, removed: 0, skipped: 0,
+      fetched: 0, matched: 0, created: 0, updated: 0, linked: 0, removed: 0, cancelled: 0, skipped: 0,
     };
     const events = byCalendar.get(rule.calendar_id);
     if (events instanceof Error) {
@@ -382,24 +424,30 @@ export async function pullShowsFromCalendar(
     const tx = db.transaction(() => {
       for (const event of events ?? []) {
         if (!event.id) continue;
-        const date = eventDate(event);
-        if (!date) continue;
 
-        // A cancelled event still has to be evaluated, so a rule only cleans up its own rows.
+        // Before the date check: a deleted event often comes back with its id and nothing else.
+        // The row that carries the id is the one drawn from it, so no rule has to match it again
+        // — a work is only touched by the rule that drew it, or by any rule of its kind when it
+        // was drawn before the rule was recorded on it.
         if (event.status === 'cancelled') {
-          const wouldMatch = evaluate(
-            { ...rule, skip_declined: 0 }, { ...event, status: 'confirmed' }, overrides
-          );
-          if (wouldMatch.matched) applyCancellation(event, rule, tally);
+          if (rule.target === 'personal') {
+            const owner = db.prepare('SELECT calendar_rule_id FROM works WHERE calendar_event_id = ?').get(event.id) as
+              { calendar_rule_id: string | null } | undefined;
+            if (owner?.calendar_rule_id && owner.calendar_rule_id !== rule.id) continue;
+          }
+          applyCancellation(event.id, rule.target, tally);
           continue;
         }
+
+        const date = eventDate(event);
+        if (!date) continue;
 
         const verdict = evaluate(rule, event, overrides);
         if (!verdict.matched) {
           // An event excluded after it was already drawn should lose its row, so the
           // correction takes effect without hunting the row down by hand.
           if (verdict.reason === 'manual' && missDropsRow(rule, overrides.get(event.id), targetOf)) {
-            applyCancellation(event, rule, tally);
+            applyCancellation(event.id, rule.target, tally);
           }
           continue;
         }
@@ -416,6 +464,13 @@ export async function pullShowsFromCalendar(
     results.push(tally);
   }
 
+  // Events that are not in the list at all any more. Only on a full run that read every
+  // calendar: with a rule or a calendar left out, «not listed» proves nothing.
+  const vanished: VanishedResult = { checked: 0, removed: 0, cancelled: 0, alive: 0, skipped: 0 };
+  if (!options.ruleId && results.every((r) => !r.error)) {
+    Object.assign(vanished, await reconcileVanished(rules, byCalendar, monthsBack, monthsAhead));
+  }
+
   // A quote whose «אופציה» event has just become a show is pointed at it.
   linkQuotesByCalendar();
   setSetting('calendar_last_sync', new Date().toISOString());
@@ -426,8 +481,148 @@ export async function pullShowsFromCalendar(
     created: results.reduce((s, r) => s + r.created, 0),
     updated: results.reduce((s, r) => s + r.updated, 0),
     linked: results.reduce((s, r) => s + r.linked, 0),
-    removed: results.reduce((s, r) => s + r.removed, 0),
+    removed: results.reduce((s, r) => s + r.removed, 0) + vanished.removed,
+    cancelled: results.reduce((s, r) => s + r.cancelled, 0) + vanished.cancelled,
+    vanished,
   };
+}
+
+/** The YYYY-MM-DD bounds of the sync window, for comparing with the dates stored on rows. */
+function windowDates(monthsBack: number, monthsAhead: number) {
+  const { timeMin, timeMax } = windowBounds(monthsBack, monthsAhead);
+  const local = (iso: string) => {
+    const d = new Date(iso);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+  return { from: local(timeMin), to: local(timeMax) };
+}
+
+/** At most this many lookups a run; the rest wait for the next sync. */
+const MAX_VANISHED_LOOKUPS = 60;
+
+/**
+ * Rows still linked to an event that the calendar no longer lists at all.
+ *
+ * Google returns a deleted event as 'cancelled' only for a while; after that it is simply not
+ * there, and a show cancelled months ago stays on the site forever unless the absence itself is
+ * noticed. Absence alone is not proof, though — the event may have moved outside the window,
+ * or the row may come from a calendar that is read by another rule. So each missing event is
+ * asked for by its id, on every calendar its kind of rule reads:
+ *
+ *  - found and live on one of them → it still exists. If a rule of the row's kind draws it, the
+ *    row is brought up to date (a show moved a year ahead); otherwise it is left alone.
+ *  - 'cancelled' or not found (404/410) on all of them → it is gone: applyCancellation.
+ *  - any other error → nothing is decided; the next sync asks again.
+ */
+export async function reconcileVanished(
+  rules: CalendarRule[],
+  byCalendar: Map<string, CalendarEvent[] | Error>,
+  monthsBack: number,
+  monthsAhead: number,
+  lookup: (calendarId: string, eventId: string) => Promise<CalendarEvent | null> = lookupEvent
+): Promise<VanishedResult> {
+  const result: VanishedResult = { checked: 0, removed: 0, cancelled: 0, alive: 0, skipped: 0 };
+  const seen = new Set<string>();
+  for (const events of byCalendar.values()) {
+    if (events instanceof Error) return result;
+    for (const e of events) if (e.id) seen.add(e.id);
+  }
+  const { from, to } = windowDates(monthsBack, monthsAhead);
+  const overrides = overrideMap();
+
+  const candidates: Array<{ target: CalendarRule['target']; eventId: string; ruleId: string | null }> = [];
+  const bandRules = rules.filter((r) => r.target === 'band');
+  if (bandRules.length) {
+    const rows = db.prepare(
+      `SELECT calendar_event_id FROM band_events
+        WHERE calendar_event_id IS NOT NULL AND calendar_cancelled_at IS NULL AND date >= ? AND date < ?`
+    ).all(from, to) as Array<{ calendar_event_id: string }>;
+    for (const r of rows) {
+      if (!seen.has(r.calendar_event_id)) candidates.push({ target: 'band', eventId: r.calendar_event_id, ruleId: null });
+    }
+  }
+  if (rules.some((r) => r.target === 'personal')) {
+    const rows = db.prepare(
+      `SELECT calendar_event_id, calendar_rule_id FROM works
+        WHERE calendar_event_id IS NOT NULL AND calendar_cancelled_at IS NULL AND date >= ? AND date < ?`
+    ).all(from, to) as Array<{ calendar_event_id: string; calendar_rule_id: string | null }>;
+    for (const r of rows) {
+      if (!seen.has(r.calendar_event_id)) {
+        candidates.push({ target: 'personal', eventId: r.calendar_event_id, ruleId: r.calendar_rule_id });
+      }
+    }
+  }
+
+  let lookups = 0;
+  for (const c of candidates) {
+    // The rules whose calendars could hold this event: the one that drew the work when that is
+    // recorded and still running, else every running rule of the row's kind.
+    const own = c.ruleId ? rules.find((r) => r.id === c.ruleId) : undefined;
+    if (c.ruleId && !own && listRules().some((r) => r.id === c.ruleId)) {
+      // Its rule exists but is switched off: its calendar is not being read, so nothing is known.
+      result.skipped++;
+      continue;
+    }
+    const candidatesRules = own ? [own] : rules.filter((r) => r.target === c.target);
+    const calendars = [...new Set(candidatesRules.map((r) => r.calendar_id))];
+    if (lookups + calendars.length > MAX_VANISHED_LOOKUPS) {
+      result.skipped++;
+      continue;
+    }
+    result.checked++;
+
+    let alive: { event: CalendarEvent; calendarId: string } | null = null;
+    let unknown = false;
+    for (const calendarId of calendars) {
+      lookups++;
+      try {
+        const event = await lookup(calendarId, c.eventId);
+        if (event && event.status !== 'cancelled') {
+          alive = { event, calendarId };
+          break;
+        }
+      } catch {
+        unknown = true;
+      }
+    }
+
+    if (alive) {
+      result.alive++;
+      const { event, calendarId } = alive;
+      const date = eventDate(event);
+      const rule = candidatesRules.find(
+        (r) => r.calendar_id === calendarId && evaluate(r, event, overrides).matched
+      );
+      if (date && rule) {
+        const tally: RuleSyncResult = {
+          ruleId: rule.id, ruleName: rule.name, target: rule.target,
+          fetched: 1, matched: 1, created: 0, updated: 0, linked: 0, removed: 0, cancelled: 0, skipped: 0,
+        };
+        const title = cleanTitle(event, evaluate(rule, event, overrides), rule);
+        db.transaction(() => {
+          if (rule.target === 'band') applyBandEvent(event, date, title, tally);
+          else applyPersonalWork(event, date, title, rule, tally);
+        })();
+      }
+      continue;
+    }
+    if (unknown) {
+      result.skipped++;
+      continue;
+    }
+    db.transaction(() => applyCancellation(c.eventId, c.target, result))();
+  }
+  return result;
+}
+
+/** An event by id: null when Google no longer has it (404/410). Other failures throw. */
+async function lookupEvent(calendarId: string, eventId: string): Promise<CalendarEvent | null> {
+  try {
+    return await getEventById(calendarId, eventId);
+  } catch (err) {
+    if (err instanceof CalendarError && err.status === 404) return null;
+    throw err;
+  }
 }
 
 /**
@@ -446,7 +641,7 @@ export function syncOneBandEvent(rule: CalendarRule, event: CalendarEvent): { ma
   if (!verdict.matched) return { matched: false };
   const tally: RuleSyncResult = {
     ruleId: rule.id, ruleName: rule.name, target: rule.target,
-    fetched: 1, matched: 1, created: 0, updated: 0, linked: 0, removed: 0, skipped: 0,
+    fetched: 1, matched: 1, created: 0, updated: 0, linked: 0, removed: 0, cancelled: 0, skipped: 0,
   };
   db.transaction(() => applyBandEvent(event, date, cleanTitle(event, verdict, rule), tally))();
   linkQuotesByCalendar();

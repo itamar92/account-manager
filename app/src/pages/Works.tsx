@@ -206,8 +206,9 @@ export function Works() {
   };
 
   // Only jobs whose date has arrived need billing; future calendar jobs are counted apart.
+  // A work whose calendar event was cancelled is not owed by anyone, so it is not counted either.
   const unbilledTotal = works
-    .filter((w) => w.status === 'unpaid' && !w.upcoming)
+    .filter((w) => w.status === 'unpaid' && !w.upcoming && !w.calendar_cancelled_at)
     .reduce((sum, w) => sum + (Number(w.total) || 0), 0);
   const upcomingCount = works.filter((w) => w.upcoming).length;
 
@@ -238,6 +239,7 @@ export function Works() {
           <option value="upcoming">עתידי</option>
           <option value="invoiced">בחשבונית</option>
           <option value="paid">שולם</option>
+          <option value="cancelled">בוטל ביומן</option>
         </select>
         <PeriodSelect year={period.year} month={period.month}
           onYearChange={period.setYear} onMonthChange={period.setMonth} />
@@ -355,6 +357,16 @@ export function Works() {
                   )}
                   {w.invoice_number && <span className="text-xs text-faint">#{w.invoice_number}</span>}
                   {!!w.status_manual && !w.invoice_id && <span className="text-xs text-faint" title="הסטטוס סומן ידנית">ידני</span>}
+                  {!!w.calendar_cancelled_at && (
+                    <span
+                      className="rounded-full px-2 py-0.5 text-xs font-semibold bg-neg-soft text-neg-ink"
+                      title={w.status === 'unpaid'
+                        ? 'האירוע בוטל ביומן. העבודה נשארה כי הוזן לה סכום ידני — היא לא נספרת כ«טרם חויב» ולא מוצגת בלוח ההופעות. אפשר למחוק אותה, או להשאיר אם יש דמי ביטול.'
+                        : 'האירוע בוטל ביומן אחרי שהעבודה כבר חויבה — אולי צריך חשבונית זיכוי.'}
+                    >
+                      בוטל ביומן
+                    </span>
+                  )}
                 </div>
               ),
             },
